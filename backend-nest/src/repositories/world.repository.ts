@@ -100,6 +100,14 @@ export const worldRepository = {
     })(polities);
   },
 
+  /** Восстановить точный реестр снапшота, удалив государства из будущего. */
+  replacePolities: (worldId: string, polities: PolityRecord[]) => {
+    db.transaction(() => {
+      db.prepare('DELETE FROM world_polities WHERE world_id = ?').run(worldId);
+      worldRepository.upsertPolities(worldId, polities);
+    })();
+  },
+
   getRegions: (worldId: string): RegionRecord[] => {
     const stmt = db.prepare('SELECT * FROM world_regions WHERE world_id = ?');
     const rows = stmt.all(worldId) as any[];

@@ -6,8 +6,11 @@
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import os from 'os';
+import { deferred } from './deferred';
 import path from 'path';
 import fs from 'fs';
+import type { gameRepository as GameRepositoryValue } from '../src/repositories';
+import { PromptBuilder } from '../src/prompt-builder';
 
 const TEST_DB = path.join(os.tmpdir(), `open-pax-stage2-${process.pid}-${Date.now()}.db`);
 process.env.OPEN_PAX_DB_PATH = TEST_DB;
@@ -16,17 +19,21 @@ let db: any;
 let worldRepository: any;
 let initSessionRegistry: any;
 let getSessionRegistry: any;
+let gameRepository: typeof GameRepositoryValue;
 
 /** Последний промпт симуляции, ушедший в «LLM» */
 let capturedPrompt = '';
 /** Счётчик вызовов механики consolidation */
 let consolidationCalls = 0;
+let consolidationPrompt = '';
 /** Счётчики для проверки атомарности раунда */
 let converterCalls = 0;
 let jumpCalls = 0;
 let npcCalls = 0;
 /** Режим ответа заглушки на механику jump */
-let jumpMode: 'normal' | 'quiet' | 'voided' | 'auto' | 'intervene' = 'normal';
+let jumpMode: 'normal' | 'quiet' | 'voided' | 'auto' | 'intervene' | 'atomic' = 'normal';
+let jumpGate: Promise<void> | null = null;
+let notifyJumpStarted: (() => void) | null = null;
 
 const WORLD_ID = 'stage2_world';
 
@@ -66,10 +73,18 @@ function jumpResponse(): any {
           { headline: 'ФРГ аннексировала Чехословакию', description: 'Второе событие.', date: '1951-02-10', mapChanges: [{ type: 'transfer', regionName: 'Чехословакия', newOwner: 'ФРГ' }] },
           { headline: 'ФРГ аннексировала Францию', description: 'Третье событие.', date: '1951-02-20', mapChanges: [{ type: 'transfer', regionName: 'Франция', newOwner: 'ФРГ' }] },
         ],
-        narration: 'Стремительная экспансия.',
+        narration: 'ФРГ захватила Польшу, Чехословакию и Францию.',
         voided: [],
         // Итоговые worldChanges при Intervene применяться НЕ должны
         worldChanges: { regionOwners: { 'Великобритания': 'ФРГ' }, regionColors: {} },
+      };
+    case 'atomic':
+      return {
+        events: [{
+          headline: 'Формируется батальон', description: 'Часть применяется один раз.', date: '1951-01-20',
+          mapChanges: [{ type: 'spawn_battalion', regionName: 'Польша', feature: { type: 'battalion', name: 'Тестовый батальон' } }],
+        }],
+        narration: 'Батальон сформирован.', voided: [], worldChanges: { regionOwners: {}, regionColors: {} },
       };
     default:
       return {
@@ -100,11 +115,15 @@ const stubProvider: any = {
     }
     if (mechanic === 'consolidation') {
       consolidationCalls++;
+      consolidationPrompt = user;
       return { content: 'КОНСПЕКТ: сжатая история первых раундов' };
     }
     if (mechanic === 'jump') {
       jumpCalls++;
       capturedPrompt = `${system}\n${user}`;
+      notifyJumpStarted?.();
+      notifyJumpStarted = null;
+      if (jumpGate) await jumpGate;
       return { content: JSON.stringify(jumpResponse()) };
     }
     if (mechanic === 'npc') npcCalls++;
@@ -118,7 +137,7 @@ const stubProvider: any = {
   clearCache() {},
 };
 
-function createGame(difficulty?: string): { gameId: string; session: any } {
+function createGame(difficulty?: string): { gameId: string; playerId: string; session: any } {
   const created = getSessionRegistry().createSession(WORLD_ID, 'Player', `${WORLD_ID}_DEU`, '#FF0000', difficulty);
   return created;
 }
@@ -132,6 +151,7 @@ beforeAll(async () => {
 
   const repos = await import('../src/repositories');
   worldRepository = repos.worldRepository;
+  gameRepository = repos.gameRepository;
 
   const registryModule = await import('../src/session-registry');
   initSessionRegistry = registryModule.initSessionRegistry;
@@ -206,6 +226,146 @@ describe('Раунд: атомарная обработка очереди', () 
     expect(resultRows).toHaveLength(1);
     expect(resultRows[0].turn).toBe(1);
     jumpMode = 'normal';
+  });
+});
+
+describe('Стабильность состояния раунда', () => {
+  it('playerId совпадает в реестре, сессии и БД', () => {
+    const created = createGame();
+    expect(created.session.getPlayer().id).toBe(created.playerId);
+    expect(created.session.getPlayer().id).toBe(gameRepository.getPlayers(created.gameId)[0].id);
+  });
+
+  it('откатывает память и БД после ошибки commit, повтор не дублирует событие', async () => {
+    jumpMode = 'atomic';
+    const { gameId, session } = createGame();
+    const dateBefore = session.getCurrentDate();
+    const turnBefore = session.getCurrentTurn();
+    session.queueAction('Сформировать батальон');
+    const commitFailure = vi.spyOn(gameRepository, 'addTurnResult').mockImplementationOnce(() => {
+      throw new Error('test commit failure');
+    });
+
+    try {
+      await expect(session.processNextAction(30)).rejects.toThrow('test commit failure');
+      expect(session.getCurrentTurn()).toBe(turnBefore);
+      expect(session.getCurrentDate()).toBe(dateBefore);
+      expect(session.getRegion(`${WORLD_ID}_POL`).objects).toHaveLength(0);
+      expect(session.canRewind()).toBe(false);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM actions WHERE game_id = ?').get(gameId).n).toBe(0);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM turn_results WHERE game_id = ?').get(gameId).n).toBe(0);
+
+      const retried = await session.processNextAction(30);
+      expect(retried.status).toBe('completed');
+      expect(session.getRegion(`${WORLD_ID}_POL`).objects).toHaveLength(1);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM actions WHERE game_id = ?').get(gameId).n).toBe(1);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM turn_results WHERE game_id = ?').get(gameId).n).toBe(1);
+      expect(gameRepository.getActions(gameId)[0].playerId).toBe(gameRepository.getPlayers(gameId)[0].id);
+      expect(session.canRewind()).toBe(true);
+
+      // Второй неуспешный раунд не должен затирать снапшот первого успешного.
+      commitFailure.mockImplementationOnce(() => { throw new Error('second commit failure'); });
+      session.queueAction('Второй батальон');
+      await expect(session.processNextAction(30)).rejects.toThrow('second commit failure');
+      expect(session.canRewind()).toBe(true);
+      expect(session.rewind()).not.toBeNull();
+      expect(session.getCurrentTurn()).toBe(turnBefore);
+      expect(session.getCurrentDate()).toBe(dateBefore);
+      expect(session.getRegion(`${WORLD_ID}_POL`).objects).toHaveLength(0);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM actions WHERE game_id = ?').get(gameId).n).toBe(0);
+    } finally {
+      commitFailure.mockRestore();
+      jumpMode = 'normal';
+    }
+  });
+
+  it('save/load/rewind не обходят блокировку активного хода', async () => {
+    // Без mapChanges: общий тестовый мир не должен влиять на следующий rewind.
+    jumpMode = 'quiet';
+    const { session } = createGame();
+    const snapshot = session.save('до активного хода');
+    const gate = deferred();
+    const started = deferred();
+    jumpGate = gate.promise;
+    notifyJumpStarted = started.resolve;
+    session.queueAction('Длинный ход');
+    const processing = session.processNextAction(30);
+
+    try {
+      await started.promise;
+      expect.soft(() => session.save('во время хода')).toThrow(/обрабатывается|занят/i);
+      expect.soft(() => getSessionRegistry().loadSavedGame(snapshot.saveId)).toThrow(/обрабатывается|занят/i);
+      expect.soft(() => session.rewind()).toThrow(/обрабатывается|занят/i);
+      expect.soft(session.canRewind()).toBe(false);
+    } finally {
+      jumpGate = null;
+      notifyJumpStarted = null;
+      gate.resolve();
+      await processing;
+      jumpMode = 'normal';
+    }
+    expect(session.getCurrentTurn()).toBe(2);
+  });
+
+  it('загрузка старого сейва сбрасывает чужой откат и исправляет ID для следующих приказов', async () => {
+    jumpMode = 'quiet';
+    try {
+      const { session, gameId, playerId } = createGame();
+      await session.processTimeSkip(30, ['Первый приказ']);
+      const { saveId } = session.save('старая ветка');
+      const data = JSON.parse(db.prepare('SELECT data FROM saves WHERE id = ?').get(saveId).data);
+      data.players[0].id = data.actions[0].playerId = 'legacy-id';
+      db.prepare('UPDATE saves SET data = ? WHERE id = ?').run(JSON.stringify(data), saveId);
+      await session.processTimeSkip(30, ['Другая ветка']);
+      getSessionRegistry().loadSavedGame(saveId);
+      expect.soft(session.canRewind()).toBe(false);
+      expect.soft(session.getPlayer().id).toBe(playerId);
+      expect.soft(session.getActions()[0].playerId).toBe(playerId);
+      await session.processTimeSkip(30, ['После восстановления']);
+      expect(gameRepository.getActions(gameId).map(a => a.playerId)).toEqual([playerId, playerId]);
+    } finally {
+      jumpMode = 'normal';
+    }
+  });
+
+  it('ошибка restore откатывает и сложность в памяти', () => {
+    const { session } = createGame();
+    const before = session.difficulty;
+    const { saveId } = session.save('для ошибки restore');
+    const row = db.prepare('SELECT data FROM saves WHERE id = ?').get(saveId);
+    const saveData = JSON.parse(row.data);
+    const failure = vi.spyOn(gameRepository, 'replaceHistory').mockImplementationOnce(() => {
+      throw new Error('restore failed');
+    });
+    try {
+      expect(() => session.loadFromSave({ ...saveData, difficulty: 'hard' })).toThrow('restore failed');
+      expect(session.difficulty).toBe(before);
+    } finally {
+      failure.mockRestore();
+    }
+  });
+
+  it('Intervene во время генерации сохраняется до применения событий', async () => {
+    jumpMode = 'quiet';
+    const { session } = createGame();
+    const gate = deferred();
+    const started = deferred();
+    jumpGate = gate.promise;
+    notifyJumpStarted = started.resolve;
+    session.queueAction('Ранняя остановка');
+    const processing = session.processNextAction(30);
+    try {
+      await started.promise;
+      session.requestIntervene();
+    } finally {
+      jumpGate = null;
+      notifyJumpStarted = null;
+      gate.resolve();
+    }
+    const action = await processing;
+    jumpMode = 'normal';
+    expect(action.result.timelineEvents).toHaveLength(1);
+    expect(action.result.events.some(event => event.includes('Intervene'))).toBe(true);
   });
 });
 
@@ -335,11 +495,23 @@ describe('Этап 2: Intervene', () => {
     expect(events).toContain('ФРГ аннексировала Польшу');
     expect(events).not.toContain('ФРГ аннексировала Францию');
     expect(events.some(e => e.includes('Intervene'))).toBe(true);
+    expect(action.result.narration).toContain('Польшу');
+    expect(action.result.narration).not.toContain('Чехословакию');
+    expect(action.result.narration).not.toContain('Францию');
+    expect(session.getResults()[0].narration).toBe(action.result.narration);
     jumpMode = 'normal';
   });
 });
 
 describe('Этап 2: auto-jump «к следующему событию»', () => {
+  it('отклоняет отсутствие targetDate и не сдвигает дату на год', async () => {
+    const { session } = createGame();
+    const before = session.getCurrentDate();
+    await expect(session.processTimeSkip(0)).rejects.toThrow(/targetDate/);
+    expect(session.getCurrentDate()).toBe(before);
+    expect(session.getCurrentTurn()).toBe(1);
+  });
+
   it('без приказов игрока дата берётся из targetDate ответа LLM, а не +365 дней', async () => {
     jumpMode = 'auto';
     converterCalls = 0;
@@ -382,31 +554,57 @@ describe('Этап 2: консолидация истории', () => {
     const { gameId, session } = createGame();
 
     // Симулируем 26 прожитых раундов без реальных ходов
-    (session as any).currentTurn = 27;
-    (session as any).results = Array.from({ length: 26 }, (_, i) => ({
+    session.currentTurn = 27;
+    session.results = Array.from({ length: 26 }, (_, i) => ({
       id: `r${i + 1}`,
       turn: i + 1,
       narration: `Раунд ${i + 1}: что-то произошло`,
       countryResponse: '',
       events: [],
     }));
-    (session as any).consolidatedUpTo = 0;
-    (session as any).consolidatedHistory = '';
+    session.actions = [
+      { id: 'old-action', playerId: 'p', turn: 1, text: 'Старый приказ', createdAt: '1951-01-01' },
+      { id: 'new-action', playerId: 'p', turn: 26, text: 'Новый приказ', createdAt: '1952-01-01' },
+    ];
+    session.consolidatedUpTo = 0;
+    session.consolidatedHistory = '';
 
     consolidationCalls = 0;
     await (session as any).maybeConsolidate();
 
     expect(consolidationCalls).toBe(1);
-    expect((session as any).consolidatedHistory).toContain('КОНСПЕКТ');
-    expect((session as any).consolidatedUpTo).toBe(26);
+    expect(session.consolidatedHistory).toContain('КОНСПЕКТ');
+    expect(session.consolidatedUpTo).toBe(16);
+    expect(consolidationPrompt).toContain('Раунд 16:');
+    expect(consolidationPrompt).not.toContain('Раунд 17:');
+    expect(consolidationPrompt).toContain('Приказы игрока: Старый приказ');
+    expect(consolidationPrompt).not.toContain('Новый приказ');
 
     const row = db.prepare('SELECT consolidated_history, consolidated_up_to FROM games WHERE id = ?').get(gameId);
     expect(row.consolidated_history).toContain('КОНСПЕКТ');
-    expect(row.consolidated_up_to).toBe(26);
+    expect(row.consolidated_up_to).toBe(16);
+
+    const vars = new PromptBuilder(session.buildGameData()).buildVariables();
+    expect(vars.ALL_EVENTS_WITH_CONSOLIDATION).not.toContain('Раунд 16: что-то произошло');
+    expect(vars.ALL_EVENTS_WITH_CONSOLIDATION).toContain('Раунд 17: что-то произошло');
+    expect(vars.ALL_EVENTS_WITH_CONSOLIDATION).toContain('Раунд 26: что-то произошло');
+    expect(vars.PLAYER_EVERY_ACTION_NOT_PREVIOUS).not.toContain('Старый приказ');
+    expect(vars.PLAYER_EVERY_ACTION_NOT_PREVIOUS).toContain('Новый приказ');
 
     // Новых раундов нет — повторный вызов ничего не делает
     await (session as any).maybeConsolidate();
     expect(consolidationCalls).toBe(1);
+
+    // До следующей консолидации хвост может превышать keepRawTail на chunkSize-1.
+    // Все раунды после границы обязаны остаться в промпте, без slice(-tail).
+    session.results.push(...Array.from({ length: 4 }, (_, i) => ({
+      id: `r${i + 27}`, turn: i + 27, narration: `Раунд ${i + 27}: после саммари`, countryResponse: '', events: [],
+    })));
+    session.currentTurn = 31;
+    const between = new PromptBuilder(session.buildGameData()).buildVariables();
+    for (let turn = 17; turn <= 30; turn++) {
+      expect(between.ALL_EVENTS_WITH_CONSOLIDATION).toContain(`Раунд ${turn}:`);
+    }
   });
 
   it('до startRound консолидация не запускается', async () => {

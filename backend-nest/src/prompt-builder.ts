@@ -5,12 +5,14 @@
  */
 
 import { PromptVariables, SimulationResult, ConvertedAction, Suggestion, AdvisorMessage, difficultyPromptBlock, normalizeDifficulty } from './prompts';
-import { buildSimulationPrompt, parseSimulationResponse, buildAutoJumpInstruction } from './prompts/simulation';
+import { buildSimulationPrompt, parseSimulationResponse, buildAutoJumpInstruction, SimulationResponseError } from './prompts/simulation';
 import { buildAdvisorPrompt, parseAdvisorResponse, buildAdvisorDialogSuffix } from './prompts/advisor';
 import { buildSuggestionsPrompt, parseSuggestionsResponse } from './prompts/suggestions';
 import { buildConverterPrompt, parseConverterResponse, buildBatchConverterPrompt, parseBatchConverterResponse } from './prompts/converter';
 import { getPromptOverride, renderPromptTemplate, PromptOverrides } from './prompts/override';
-import { LLMRouter } from './llm';
+import { buildChatPrompt, buildChatDialogSuffix, buildChatGameContext } from './prompts/chat';
+import type { DiplomaticChat } from './repositories/chat.repository';
+import { LLMRouter, LLMError } from './llm';
 
 interface GameData {
   id: string;
@@ -20,8 +22,8 @@ interface GameData {
   difficulty?: string;
   /** Консолидированная история ранних раундов (Этап 2) */
   consolidatedHistory?: string;
-  /** Сколько последних раундов держать сырыми при консолидации */
-  consolidationTail?: number;
+  /** Последний раунд, уже входящий в consolidatedHistory. */
+  consolidatedUpTo?: number;
   /** Этап 3: предформатированные транскрипты дипломатических чатов */
   chatTranscripts?: string;
   /** Этап 5: кастомные правила симуляции мира (rules.md пресет-пакета) */
@@ -151,9 +153,9 @@ export class PromptBuilder {
     return {
       STARTING_ROUND_DATE: this.game.world.startDate || '1951-01-01',
       ORIGIN_ROUND_DATE: this.game.currentDate,
-      TARGET_ROUND_DATE: this.calculateTargetDate(this.game.currentDate, 30),
-      ORIGIN_ROUND_GRAMMATICAL_DATE: this.toGrammaticalDate(this.game.currentDate),
-      TARGET_ROUND_GRAMMATICAL_DATE: this.toGrammaticalDate(this.calculateTargetDate(this.game.currentDate, 30)),
+      TARGET_ROUND_DATE: calculateTargetDate(this.game.currentDate, 30),
+      ORIGIN_ROUND_GRAMMATICAL_DATE: toGrammaticalDate(this.game.currentDate),
+      TARGET_ROUND_GRAMMATICAL_DATE: toGrammaticalDate(calculateTargetDate(this.game.currentDate, 30)),
       CURRENT_ROUND_NUMBER: this.game.currentTurn,
 
       WORLD_BEFORE_ROUND_ONE_TEXT: this.game.world.basePrompt || 'Альтернативная история',
@@ -292,8 +294,13 @@ export class PromptBuilder {
 
   // Все прошлые действия
   private buildAllPastActions(): string {
-    const pastActions = this.game.actions.filter(a => a.turn < this.game.currentTurn);
-    if (pastActions.length === 0) return 'Нет прошлых действий';
+    const consolidatedThrough = this.game.consolidatedHistory?.trim() ? this.game.consolidatedUpTo ?? 0 : 0;
+    const pastActions = this.game.actions.filter(a =>
+      a.turn < this.game.currentTurn && a.turn > consolidatedThrough
+    );
+    if (pastActions.length === 0) return consolidatedThrough > 0
+      ? 'Ранние приказы включены в консолидированную историю.'
+      : 'Нет прошлых действий';
 
     const byTurn: Record<number, string[]> = {};
     for (const action of pastActions) {
@@ -320,12 +327,14 @@ export class PromptBuilder {
       ).join('\n\n');
     }
 
-    const tail = this.game.consolidationTail ?? 10;
-    const rawTail = this.game.results.slice(-tail);
+    const consolidatedThrough = this.game.consolidatedUpTo ?? 0;
+    // Между запусками консолидации неконсолидированных раундов может быть
+    // больше keepRawTail. Их нельзя обрезать: это потеря начала текущего хвоста.
+    const rawRounds = this.game.results.filter(r => r.turn > consolidatedThrough);
     let out = `[Консолидированная история ранних раундов]\n${consolidated}`;
-    if (rawTail.length > 0) {
-      out += `\n\n[Последние раунды — подробно]\n` +
-        rawTail.map(r => `Раунд ${r.turn}: ${r.narration}`).join('\n\n');
+    if (rawRounds.length > 0) {
+      out += `\n\n[Неконсолидированные раунды — подробно]\n` +
+        rawRounds.map(r => `Раунд ${r.turn}: ${r.narration}`).join('\n\n');
     }
     return out;
   }
@@ -344,23 +353,23 @@ export class PromptBuilder {
 
     return polities;
   }
+}
 
-  // Расчёт целевой даты
-  private calculateTargetDate(startDate: string, days: number): string {
-    const date = new Date(startDate);
-    date.setDate(date.getDate() + days);
-    return date.toISOString().split('T')[0];
-  }
+// Расчёт целевой даты
+function calculateTargetDate(startDate: string, days: number): string {
+  const date = new Date(startDate);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().split('T')[0];
+}
 
-  // Дата в грамматическом формате
-  private toGrammaticalDate(dateStr: string): string {
-    const months = [
-      'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
-      'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'
-    ];
-    const date = new Date(dateStr);
-    return `${date.getDate()} ${months[date.getMonth()]} ${date.getFullYear()}`;
-  }
+// Дата в грамматическом формате
+function toGrammaticalDate(dateStr: string): string {
+  const months = [
+    'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
+    'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'
+  ];
+  const date = new Date(dateStr);
+  return `${date.getUTCDate()} ${months[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
 }
 
 // Класс для работы с LLM через промпты
@@ -382,8 +391,8 @@ export class PromptEngine {
 
     // Обновляем целевую дату
     const vars = builder.buildVariables();
-    vars.TARGET_ROUND_DATE = this.calculateTargetDate(game.currentDate, jumpDays);
-    vars.TARGET_ROUND_GRAMMATICAL_DATE = this.toGrammaticalDate(vars.TARGET_ROUND_DATE);
+    vars.TARGET_ROUND_DATE = calculateTargetDate(game.currentDate, jumpDays);
+    vars.TARGET_ROUND_GRAMMATICAL_DATE = toGrammaticalDate(vars.TARGET_ROUND_DATE);
     vars.PLAYER_ACTIONS_THIS_ROUND = actions.join('\n');
 
     const promptOverride = getPromptOverride(await resolveWorldPrompts(game), 'simulation');
@@ -413,7 +422,11 @@ export class PromptEngine {
       { temperature: 0.7 }
     );
 
-    return parseSimulationResponse(response.content);
+    const result = parseSimulationResponse(response.content);
+    if (autoJump && (!result.targetDate || result.targetDate <= game.currentDate || result.targetDate > vars.TARGET_ROUND_DATE)) {
+      throw new SimulationResponseError('targetDate должна находиться в пределах следующего года');
+    }
+    return result;
   }
 
   async convertAction(game: GameData, actionText: string): Promise<ConvertedAction> {
@@ -429,7 +442,7 @@ export class PromptEngine {
       { temperature: 0.5 }
     );
 
-    return parseConverterResponse(response.content);
+    return parseConverterResponse(response.content, actionText);
   }
 
   /**
@@ -461,10 +474,45 @@ export class PromptEngine {
       'converter',
       'Ты — аналитик приказов в глобальной стратегической игре. Отвечай только JSON.',
       prompt,
-      { temperature: 0.5 }
+      // Batch возвращает массив, а response_format=json_object требует объект.
+      { temperature: 0.5, jsonMode: false }
     );
 
     return parseBatchConverterResponse(response.content, actionTexts);
+  }
+
+  async getDiplomaticChatResponse(game: GameData, chat: DiplomaticChat, speakerId: string): Promise<string> {
+    const vars = new PromptBuilder(game).buildVariables();
+    const participants = chat.participantIds.map(id => {
+      const polity = game.world.polities?.[id];
+      return {
+        id,
+        name: polity?.name ?? id,
+        description: polity?.description,
+      };
+    });
+    const speaker = participants.find(participant => participant.id === speakerId);
+    if (!speaker) throw new Error('Chat speaker not found');
+
+    const promptOverride = getPromptOverride(await resolveWorldPrompts(game), 'chat');
+    const prompt = promptOverride
+      ? renderPromptTemplate(promptOverride, vars) + buildChatGameContext(vars) + buildChatDialogSuffix(chat, speaker, participants)
+      : buildChatPrompt(vars, chat, speaker, participants);
+    const response = await this.llm.generate(
+      'advisor',
+      `Ты — дипломатический представитель государства ${speaker.name}, а не советник игрока.`,
+      prompt,
+      { temperature: 0.7, jsonMode: false },
+    );
+    const content = response.content.trim();
+    if (!content) {
+      throw new LLMError('Пустой ответ дипломата', {
+        provider: this.llm.mechanicConfig('advisor').provider,
+        mechanic: 'advisor',
+        retriable: true,
+      });
+    }
+    return content;
   }
 
   async getAdvisor(game: GameData, message: string, history: AdvisorMessage[] = []): Promise<string> {
@@ -481,7 +529,7 @@ export class PromptEngine {
       'advisor',
       'Ты — мудрый советник лидера государства в альтернативной истории.',
       prompt,
-      { temperature: 0.7 }
+      { temperature: 0.7, jsonMode: false }
     );
 
     return parseAdvisorResponse(response.content);
@@ -495,7 +543,7 @@ export class PromptEngine {
     game: GameData,
     message: string,
     history: AdvisorMessage[] = [],
-    onToken: (charsSoFar: number) => void
+    onToken: (charsSoFar: number, delta?: string) => void
   ): Promise<string> {
     const builder = new PromptBuilder(game);
     const vars = builder.buildVariables();
@@ -509,7 +557,7 @@ export class PromptEngine {
       'Ты — мудрый советник лидера государства в альтернативной истории.',
       prompt,
       onToken,
-      { temperature: 0.7 }
+      { temperature: 0.7, jsonMode: false }
     );
 
     return response.content;
@@ -529,20 +577,5 @@ export class PromptEngine {
     );
 
     return parseSuggestionsResponse(response.content);
-  }
-
-  private calculateTargetDate(startDate: string, days: number): string {
-    const date = new Date(startDate);
-    date.setDate(date.getDate() + days);
-    return date.toISOString().split('T')[0];
-  }
-
-  private toGrammaticalDate(dateStr: string): string {
-    const months = [
-      'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
-      'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'
-    ];
-    const date = new Date(dateStr);
-    return `${date.getDate()} ${months[date.getMonth()]} ${date.getFullYear()}`;
   }
 }

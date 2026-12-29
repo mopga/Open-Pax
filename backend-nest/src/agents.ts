@@ -99,7 +99,7 @@ export class GameController {
     gameData: any,
     message: string,
     history: any[] = [],
-    onToken: (charsSoFar: number) => void
+    onToken: (charsSoFar: number, delta?: string) => void
   ): Promise<string> {
     if (!this.promptEngine) {
       this.initPromptEngine(gameData);

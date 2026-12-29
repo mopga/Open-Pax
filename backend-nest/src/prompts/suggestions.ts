@@ -75,7 +75,15 @@ VERY IMPORTANT: Отвечай ТОЛЬКО валидным JSON.`;
 export function parseSuggestionsResponse(text: string): Suggestion[] {
   try {
     const parsed = parseJsonLoose<any>(text);
-    return parsed.suggestions || [];
+    if (!Array.isArray(parsed?.suggestions)) return [];
+    return parsed.suggestions
+      .filter((item: Suggestion) => typeof item?.topic === 'string' && Array.isArray(item.actions))
+      .map((item: Suggestion) => ({
+        topic: item.topic,
+        description: typeof item.description === 'string' ? item.description : '',
+        actions: item.actions.filter(action => typeof action?.title === 'string'
+          && typeof action.content === 'string' && action.content.trim() && action.content.length <= 2000),
+      }));
   } catch (e) {
     console.error('[PARSER] Failed to parse suggestions:', e);
     return [];

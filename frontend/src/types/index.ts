@@ -87,12 +87,17 @@ export interface Polity {
   flag?: string | null;
 }
 
-export interface World {
+export interface WorldInstructions {
+  basePrompt: string;
+  simulationRules: string;
+  prompts: Record<string, string>;
+}
+
+export interface World extends WorldInstructions {
   id: string;
   name: string;
   description: string;
   startDate: string;
-  basePrompt: string;
   historicalAccuracy: number;
   regions: Record<string, Region>;
   /** Реестр государств по id (с сервера приходит массивом, нормализуется в gameApi.get) */

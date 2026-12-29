@@ -8,17 +8,35 @@ import { MapboxMapView } from './components/Map/MapboxMapView';
 import { TemplateSelector } from './components/Game/TemplateSelector';
 import { CountrySelector } from './components/Game/CountrySelector';
 import { AdvisorChat } from './components/Game/AdvisorChat';
+import { DiplomacyPanel } from './components/Game/DiplomacyPanel';
 import { Landing } from './components/Game/Landing';
 import { SaveGameModal } from './components/Game/SaveGameModal';
 import { HudBar } from './components/Game/HudBar';
+import { InstructionsEditor } from './components/Game/InstructionsEditor';
 import { GameLoader } from './components/Game/GameLoader';
 import { Fab } from './components/Game/Fab';
-import { gameApi, worldApi, savesApi, settingsApi, usageApi, type GameUsage, type LLMSettingsView } from './services/api';
+import {
+  gameApi, worldApi, savesApi, settingsApi, usageApi,
+  type GameUsage, type LLMSettingsView, type SaveSummary,
+} from './services/api';
 import { LLMSettingsModal } from './components/Settings/LLMSettingsModal';
-import type { Region, Polity } from './types';
+import type { Game, Region, Polity } from './types';
 import { useGameStore, useUIStore, useActionsStore, useChatStore } from './stores';
 import { useSSE } from './services/sse';
 import { renderMarkdown } from './utils/inlineMarkdown';
+
+interface SpeechRecognitionLike {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onend: (() => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
 
 // Вспомогательная функция: форматирование диапазона дат
 const formatDateRange = (start: string, end: string): string => {
@@ -28,8 +46,8 @@ const formatDateRange = (start: string, end: string): string => {
 
     const months = ['Янв', 'Фев', 'Мар', 'Апр', 'Май', 'Июн', 'Июл', 'Авг', 'Сен', 'Окт', 'Ноя', 'Дек'];
 
-    const startStr = `${startDate.getDate()} ${months[startDate.getMonth()]} ${startDate.getFullYear()}`;
-    const endStr = `${endDate.getDate()} ${months[endDate.getMonth()]} ${endDate.getFullYear()}`;
+    const startStr = `${startDate.getUTCDate()} ${months[startDate.getUTCMonth()]} ${startDate.getUTCFullYear()}`;
+    const endStr = `${endDate.getUTCDate()} ${months[endDate.getUTCMonth()]} ${endDate.getUTCFullYear()}`;
 
     return `${startStr} — ${endStr}`;
   } catch {
@@ -49,11 +67,11 @@ function App() {
 
   const {
     currentView, loading, showJumpMenu,
-    showPromptEditor, editingPrompt,
+    showPromptEditor,
     showActions, actionsMaximized, actionsSize, isResizing,
     selectedTemplate,
     setCurrentView, setLoading, setShowJumpMenu,
-    setShowPromptEditor, setEditingPrompt,
+    setShowPromptEditor,
     setShowActions, setActionsMaximized, setActionsSize, setIsResizing,
     setSelectedTemplate,
   } = useUIStore();
@@ -67,12 +85,8 @@ function App() {
   const panelTab = useChatStore(s => s.panelTab);
   const setPanelTab = useChatStore(s => s.setPanelTab);
 
-  // Привязка chatStore к текущей игре (при смене игры лента советника сбрасывается)
   const currentGameId = currentGame?.id || null;
-  useEffect(() => {
-    const chatStore = useChatStore.getState();
-    chatStore.setGameId(currentGameId);
-  }, [currentGameId]);
+  const branch = useRef(0);
 
   // Модель ИИ: свой ключ / подписка / локальная модель + расход токенов
   const [llmView, setLlmView] = useState<LLMSettingsView | null>(null);
@@ -144,7 +158,9 @@ function App() {
 
   /** Полная сверка игры и карты с сервером — после хода и отката */
   const syncGameFromServer = async (gameId: string, highlight = true) => {
+    const requestBranch = branch.current;
     const updatedGame = await gameApi.get(gameId);
+    if (requestBranch !== branch.current) return updatedGame;
     setCurrentGame(prev => (prev ? {
       ...prev,
       currentTurn: updatedGame.currentTurn,
@@ -153,6 +169,7 @@ function App() {
     } : updatedGame));
     applyRegionChanges(Object.values(updatedGame.world?.regions || {}), highlight);
     applyPolityChanges(Object.values(updatedGame.world?.polities || {}), true);
+    return updatedGame;
   };
 
   // Refs (not in store - DOM refs)
@@ -191,14 +208,19 @@ function App() {
 
   // Time-skip handler (Phase 4)
   const handleTimeSkip = async (days: number) => {
-    if (!currentGame) return;
+    if (!currentGame || loading) return;
 
+    const requestBranch = branch.current;
     setLoading(true);
+    setTurnError('');
+    let committed = false;
 
     try {
       const draftActions = pendingActions.map(action => action.text);
       const result = await gameApi.timeSkip(currentGame.id, days, draftActions);
 
+      if (requestBranch !== branch.current) return;
+      committed = true;
       if (result.type === 'actions_processed') {
         const turnActions = result.actions || [];
         const turnResult = turnActions.find(action => action.result)?.result;
@@ -241,16 +263,40 @@ function App() {
         } : prev);
       }
       clearPendingActions();
+      setSuggestions([]);
       setLiveTimelineEvents([]);
       // Итоговая сверка карты: события уже перекрасили регионы по SSE,
       // здесь доезжают worldChanges конца хода и всё, что SSE мог пропустить
       await syncGameFromServer(currentGame.id);
     } catch (e) {
       console.error('Time-skip failed:', e);
-      setLiveTimelineEvents([]);
+      if (requestBranch !== branch.current) return;
+      // При потере HTTP-ответа ход мог уже сохраниться. Сначала сверяемся с БД.
+      try {
+        const updated = await syncGameFromServer(currentGame.id, false);
+        if (requestBranch !== branch.current) return;
+        if (updated.currentTurn > currentGame.currentTurn) {
+          if (!committed) setHistory(updated.history ?? []);
+          clearPendingActions();
+          setSuggestions([]);
+          return;
+        }
+      } catch {
+        if (requestBranch !== branch.current) return;
+        alert(committed
+          ? 'Ход сохранён, но обновить карту не удалось. Откройте игру заново.'
+          : 'Связь прервалась. Перед повтором проверьте номер хода в меню игр.');
+        return;
+      }
+      setTurnError(e instanceof Error ? e.message : 'Неизвестная ошибка симуляции');
+    } finally {
+      if (requestBranch === branch.current) {
+        setLiveTimelineEvents([]);
+        setIsProcessingTurn(false);
+        setTurnProgress('');
+        setLoading(false);
+      }
     }
-
-    setLoading(false);
   };
 
   // Этап 2: Rewind — откат на ход назад
@@ -258,20 +304,17 @@ function App() {
     if (!currentGame || loading) return;
     if (!window.confirm('Откатить последний ход? Мир вернётся к предыдущему состоянию.')) return;
 
+    const requestBranch = branch.current;
     setLoading(true);
     try {
       await gameApi.rewind(currentGame.id);
-      await syncGameFromServer(currentGame.id, false);
-      const updatedGame = useGameStore.getState().currentGame!;
-
-      addHistory({
-        turn: updatedGame.currentTurn,
-        action: '⏪ Откат',
-        result: 'Последний ход отменён, мир возвращён к предыдущему состоянию',
-      });
+      const updatedGame = await gameApi.get(currentGame.id);
+      if (requestBranch !== branch.current) return;
+      enterGame(updatedGame);
     } catch (e) {
+      if (requestBranch !== branch.current) return;
       console.error('Rewind failed:', e);
-      alert('Не удалось откатить ход — снапшот появляется после первого сыгранного хода.');
+      alert(e instanceof Error ? e.message : 'Не удалось откатить ход.');
     }
 
     setLoading(false);
@@ -293,40 +336,160 @@ function App() {
     setSelectedRegion(regionId);
   };
 
+  const refreshSuggestions = async () => {
+    if (!currentGame) return;
+    const requestBranch = branch.current;
+    try {
+      const data = await gameApi.getSuggestions(currentGame.id);
+      if (requestBranch === branch.current && useGameStore.getState().currentGame?.currentTurn === currentGame.currentTurn) {
+        setSuggestions(data.suggestions || []);
+      }
+    } catch (e) { console.error(e); }
+  };
+
   // Этап 6: открытие панели управления (FAB)
   const openActionsPanel = () => {
+    setShowChats(false);
     setShowActions(true);
-    if (suggestions.length === 0 && currentGame) {
-      (async () => {
-        try {
-          const data = await gameApi.getSuggestions(currentGame.id);
-          setSuggestions(data.suggestions || []);
-        } catch (e) { console.error(e); }
-      })();
+    if (suggestions.length === 0) void refreshSuggestions();
+  };
+
+  const handleEnhanceAction = async () => {
+    const text = newActionText.trim();
+    if (!currentGame || !text || enhancingAction) return;
+    const requestBranch = branch.current;
+    setEnhancingAction(true);
+    setActionError('');
+    try {
+      const result = await gameApi.enhanceAction(currentGame.id, text);
+      if (requestBranch === branch.current && useActionsStore.getState().newActionText.trim() === text) {
+        setNewActionText(result.text);
+      }
+    } catch (e) {
+      if (requestBranch === branch.current) setActionError(e instanceof Error ? e.message : 'Не удалось улучшить действие');
+    } finally {
+      if (requestBranch === branch.current) setEnhancingAction(false);
     }
   };
 
-  // Этап 6: возобновление сохранённой игры с лендинга
-  const handleResumeSave = async (save: any) => {
-    if (!save?.id || !save?.game_id) return;
+  const handleVoiceInput = () => {
+    if (listening) {
+      speechRef.current?.stop();
+      return;
+    }
+    // Известный DOM-браузер с необязательным prefixed API; внешние данные здесь не читаются.
+    const speechWindow = window as Window & {
+      SpeechRecognition?: SpeechRecognitionConstructor;
+      webkitSpeechRecognition?: SpeechRecognitionConstructor;
+    };
+    const Recognition = speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition;
+    if (!Recognition) {
+      setActionError('Голосовой ввод не поддерживается этим браузером. Введите приказ текстом.');
+      return;
+    }
+
+    const recognition = new Recognition();
+    const initialText = newActionText.trim();
+    recognition.lang = 'ru-RU';
+    recognition.interimResults = true;
+    recognition.continuous = false;
+    recognition.onresult = event => {
+      let transcript = '';
+      for (let i = 0; i < event.results.length; i++) {
+        transcript += `${event.results[i][0]?.transcript ?? ''} `;
+      }
+      setNewActionText(`${initialText} ${transcript.trim()}`.trim());
+    };
+    recognition.onerror = () => {
+      setActionError('Не удалось распознать речь. Введите приказ текстом.');
+      setListening(false);
+    };
+    recognition.onend = () => {
+      setListening(false);
+      speechRef.current = null;
+    };
+    speechRef.current = recognition;
+    setActionError('');
+    try {
+      recognition.start();
+      setListening(true);
+    } catch {
+      speechRef.current = null;
+      setActionError('Браузер не разрешил доступ к микрофону.');
+    }
+  };
+
+  const resetBranch = () => {
+    branch.current++;
+    const speech = speechRef.current;
+    if (speech) {
+      speech.onresult = speech.onend = speech.onerror = null;
+      speech.stop();
+      speechRef.current = null;
+    }
+    setListening(false);
+    setEnhancingAction(false);
+    setActionError('');
+    useActionsStore.getState().reset();
+    useChatStore.getState().reset();
+    clearPendingActions();
+    clearChangedRegions();
+    setLiveTimelineEvents([]);
+    setIsProcessingTurn(false);
+    setTurnProgress('');
+    setTurnError('');
+    setShowJumpMenu(false);
+    setShowActions(false);
+    setShowChats(false);
+    setShowPromptEditor(false);
+    setShowSaveModal(false);
+  };
+
+  const leaveGame = () => {
+    resetBranch();
+    useGameStore.getState().reset();
+    setLoading(false);
+    setCurrentView('menu');
+  };
+
+  const enterGame = (game: Game) => {
+    resetBranch();
+    useChatStore.getState().setGameId(game.id);
+    setCurrentGame(game);
+    setCurrentWorld(game.world);
+    const regionId = game.players?.[0]?.regionId;
+    if (regionId) {
+      setSelectedRegion(regionId);
+      const code = game.players?.[0]?.polityId || game.world.regions[regionId]?.owner || String(regionId).split('_').pop();
+      if (code) setSelectedCountry(code);
+    }
+    setHistory(game.history ?? []);
+    setCurrentView('game');
+  };
+
+  const handleResumeGame = async (gameId: string) => {
     setLoading(true);
     try {
+      enterGame(await gameApi.get(gameId));
+    } catch (e) {
+      console.error('[Game] Failed to resume campaign:', e);
+      alert(e instanceof Error ? e.message : 'Ошибка загрузки игры');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Загрузка ручного сейва поверх текущего состояния той же кампании
+  const handleResumeSave = async (save: SaveSummary) => {
+    setLoading(true);
+    try {
+      const requestBranch = branch.current;
       await gameApi.loadSave(save.id);
       const game = await gameApi.get(save.game_id);
-      setCurrentGame(game);
-      setCurrentWorld(game.world);
-      const regionId = game.players?.[0]?.regionId;
-      if (regionId) {
-        setSelectedRegion(regionId);
-        // Государство игрока: polityId; у старых игр — код из id региона `${worldId}_${code}`
-        const code = game.players?.[0]?.polityId || game.world.regions[regionId]?.owner || String(regionId).split('_').pop();
-        if (code) setSelectedCountry(code);
-      }
-      setHistory(game.history ?? []);
-      setCurrentView('game');
+      if (requestBranch === branch.current) enterGame(game);
     } catch (e) {
       console.error('[Save] Failed to resume save:', e);
-      alert('Ошибка загрузки сохранения');
+      alert(e instanceof Error ? e.message : 'Ошибка загрузки сохранения');
     } finally {
       setLoading(false);
     }
@@ -338,6 +501,7 @@ function App() {
       onNewGame={() => requireModel(() => setCurrentView('select-template'))}
       llmView={llmView}
       onOpenSettings={() => setSettingsModal({ onboarding: false })}
+      onResumeGame={handleResumeGame}
       onResumeSave={handleResumeSave}
     />
   );
@@ -349,12 +513,13 @@ function App() {
       'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'
     ];
     const date = new Date(dateStr);
-    return `${date.getDate()} ${months[date.getMonth()]} ${date.getFullYear()}`;
+    return `${date.getUTCDate()} ${months[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
   };
 
   // SSE real-time updates
   const [isProcessingTurn, setIsProcessingTurn] = useState(false);
   const [turnProgress, setTurnProgress] = useState<string>('');
+  const [turnError, setTurnError] = useState('');
   const [liveTimelineEvents, setLiveTimelineEvents] = useState<Array<{
     headline: string;
     description?: string;
@@ -364,8 +529,20 @@ function App() {
   // Этап 2: сложность новой игры
   const [difficulty, setDifficulty] = useState<string>('normal');
 
-  // Этап 6: модалка сохранения (замена prompt())
+  // Дипломатические чаты и ручное сохранение
+  const [showChats, setShowChats] = useState(false);
   const [showSaveModal, setShowSaveModal] = useState(false);
+  const [enhancingAction, setEnhancingAction] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const [listening, setListening] = useState(false);
+  const speechRef = useRef<SpeechRecognitionLike | null>(null);
+
+  useEffect(() => () => {
+    if (speechRef.current) {
+      speechRef.current.onend = null;
+      speechRef.current.stop();
+    }
+  }, []);
 
   useSSE(currentGame?.id || null, {
     onTurnStart: (data) => {
@@ -453,12 +630,7 @@ function App() {
           turn={currentGame?.currentTurn || 1}
           dateISO={currentGame?.currentDate || '1951-01-01'}
           loading={loading}
-          onBack={() => {
-            setCurrentView('menu');
-            setCurrentWorld(null);
-            setCurrentGame(null);
-            setHistory([]);
-          }}
+          onBack={leaveGame}
           onRewind={handleRewind}
           onTimeSkip={handleTimeSkip}
           timelineOpen={showJumpMenu}
@@ -479,6 +651,17 @@ function App() {
               >
                 ⏸ Intervene
               </button>
+            </div>
+          )}
+          {turnError && !isProcessingTurn && (
+            <div className="turn-error-banner" role="alert">
+              <span className="turn-error-text">
+                <strong>Ход не выполнен.</strong> {turnError} Приказы сохранены.
+              </span>
+              <button type="button" className="turn-error-retry" onClick={() => setShowJumpMenu(true)}>
+                Выбрать период и повторить
+              </button>
+              <button type="button" className="btn-close" onClick={() => setTurnError('')} aria-label="Закрыть ошибку">×</button>
             </div>
           )}
           {liveTimelineEvents.length > 0 && (
@@ -545,28 +728,24 @@ function App() {
             <div className="save-load-section">
               <button
                 className="btn-save"
+                disabled={loading}
                 onClick={() => setShowSaveModal(true)}
               >
                 💾 Сохранить
               </button>
               <button
                 className="btn-load"
+                disabled={loading}
                 onClick={async () => {
                   try {
                     const data = await savesApi.list();
-                    if (data.saves.length === 0) {
-                      alert('Нет сохранённых игр');
+                    const save = data.saves.find(item => item.game_id === currentGame?.id && item.name !== '__rewind__');
+                    if (!save) {
+                      alert('Нет ручных сохранений для текущей игры');
                       return;
                     }
-                    const save = data.saves[0];
-                    if (save && confirm(`Загрузить "${save.name}" (Ход ${save.current_turn})?`)) {
-                      await gameApi.loadSave(save.id);
-                      if (currentGame) {
-                        const game = await gameApi.get(currentGame.id);
-                        setCurrentGame(game);
-                        setHistory([]);
-                        alert('Игра загружена!');
-                      }
+                    if (confirm(`Загрузить "${save.name}" (Ход ${save.current_turn})?`)) {
+                      await handleResumeSave(save);
                     }
                   } catch (e) {
                     console.error(e);
@@ -578,10 +757,7 @@ function App() {
               </button>
               <button
                 className="btn-edit-prompt"
-                onClick={() => {
-                  setEditingPrompt(currentWorld?.basePrompt || '');
-                  setShowPromptEditor(true);
-                }}
+                onClick={() => setShowPromptEditor(true)}
                 title="Редактировать промпт мира"
               >
                 📝 Промпт
@@ -601,8 +777,9 @@ function App() {
             )}
 
             {/* Этап 6: FAB-группа (действия) */}
-            {!showActions && (
+            {!showActions && !showChats && (
               <Fab items={[
+                { icon: '💬', title: 'Дипломатические чаты', onClick: () => setShowChats(true) },
                 { icon: '⚡', title: 'Действия', onClick: openActionsPanel },
               ]} />
             )}
@@ -663,13 +840,7 @@ function App() {
                   {/* Generate Button */}
                   <button
                     className="btn-generate-suggestions"
-                    onClick={async () => {
-                      if (!currentGame) return;
-                      try {
-                        const data = await gameApi.getSuggestions(currentGame.id);
-                        setSuggestions(data.suggestions || []);
-                      } catch (e) { console.error(e); }
-                    }}
+                    onClick={refreshSuggestions}
                   >
                     🔄 Сгенерировать действия
                   </button>
@@ -686,6 +857,7 @@ function App() {
                               key={ai}
                               className="suggestion-action"
                               onClick={() => {
+                                if (loading || pendingActions.length >= 20) return;
                                 const text = a.content;
                                 addPendingAction({
                                   id: `suggestion-${Date.now()}-${ai}`,
@@ -714,6 +886,7 @@ function App() {
                             <span className="pending-text">{action.text}</span>
                             <button
                               className="btn-remove-pending"
+                              disabled={loading}
                               onClick={() => removePendingAction(action.id)}
                             >
                               ×
@@ -727,27 +900,51 @@ function App() {
                   {/* Manual Action Input */}
                   <div className="manual-action-input">
                     <textarea
+                      maxLength={2000}
                       value={newActionText}
-                      onChange={(e) => setNewActionText(e.target.value)}
+                      onChange={(e) => {
+                        setNewActionText(e.target.value);
+                        setActionError('');
+                      }}
                       placeholder="Опишите действие своими словами…"
                       rows={2}
                     />
-                    <button
-                      className="btn-add-pending"
-                       onClick={() => {
-                         if (newActionText.trim() && currentGame) {
-                           const text = newActionText.trim();
-                           addPendingAction({
-                            id: `manual-${Date.now()}`,
-                            text
-                          });
-                          setNewActionText('');
-                        }
-                      }}
-                      disabled={!newActionText.trim()}
-                    >
-                      + Добавить
-                    </button>
+                    <div className="manual-action-toolbar">
+                      <button
+                        type="button"
+                        className="btn-enhance-action"
+                        onClick={handleEnhanceAction}
+                        disabled={!newActionText.trim() || enhancingAction || listening}
+                        title="Улучшить формулировку с помощью локальной модели"
+                      >
+                        {enhancingAction ? '✨ Улучшаю…' : '✨ Улучшить'}
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn-voice-action${listening ? ' active' : ''}`}
+                        onClick={handleVoiceInput}
+                        disabled={enhancingAction}
+                        title="Голосовой ввод браузера"
+                      >
+                        {listening ? '■ Остановить' : '🎤 Диктовка'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-add-pending"
+                        onClick={() => {
+                          if (newActionText.trim() && currentGame) {
+                            const text = newActionText.trim();
+                            addPendingAction({ id: `manual-${Date.now()}`, text });
+                            setNewActionText('');
+                            setActionError('');
+                          }
+                        }}
+                        disabled={loading || listening || !newActionText.trim() || enhancingAction || newActionText.trim().length > 2000 || pendingActions.length >= 20}
+                      >
+                        + Добавить
+                      </button>
+                    </div>
+                    {actionError && <div className="action-input-error" role="alert">{actionError}</div>}
                   </div>
                 </div>
                 )}
@@ -774,6 +971,15 @@ function App() {
                 </div>
                 )}
               </div>
+            )}
+
+            {showChats && currentGame && (
+              <DiplomacyPanel
+                gameId={currentGame.id}
+                playerPolityId={playerPolityId}
+                polities={currentWorld.polities || {}}
+                onClose={() => setShowChats(false)}
+              />
             )}
 
             {/* History */}
@@ -821,12 +1027,7 @@ function App() {
             </div>
 
             {/* Back button */}
-            <button className="btn-back" onClick={() => {
-              setCurrentView('menu');
-              setCurrentWorld(null);
-              setCurrentGame(null);
-              setHistory([]);
-            }}>
+            <button className="btn-back" onClick={leaveGame}>
               ← В меню
             </button>
 
@@ -842,58 +1043,18 @@ function App() {
                   setShowSaveModal(false);
                 } catch (e) {
                   console.error(e);
-                  alert('Ошибка сохранения');
+                  alert(e instanceof Error ? e.message : 'Ошибка сохранения');
                 }
               }}
             />
 
-            {/* Prompt Editor Modal */}
-            {showPromptEditor && (
-              <div className="prompt-editor-modal">
-                <div className="prompt-editor-overlay" onClick={() => setShowPromptEditor(false)} />
-                <div className="prompt-editor-content">
-                  <div className="prompt-editor-header">
-                    <h3>📝 Редактирование промпта мира</h3>
-                    <button className="btn-close-prompt" onClick={() => setShowPromptEditor(false)}>×</button>
-                  </div>
-                  <p className="prompt-editor-desc">
-                    Этот промпт определяет историю вашего мира, поведение NPC стран и возможные события.
-                    Изменения вступят в силу для будущих ходов.
-                  </p>
-                  <textarea
-                    className="prompt-editor-textarea"
-                    value={editingPrompt}
-                    onChange={(e) => setEditingPrompt(e.target.value)}
-                    placeholder="Опишите ключевые особенности вашего мира..."
-                    rows={10}
-                  />
-                  <div className="prompt-editor-footer">
-                    <span className="char-count">{editingPrompt.length} символов</span>
-                    <div className="prompt-editor-actions">
-                      <button className="btn-cancel-prompt" onClick={() => setShowPromptEditor(false)}>
-                        Отмена
-                      </button>
-                      <button
-                        className="btn-save-prompt"
-                        onClick={async () => {
-                          if (!currentWorld) return;
-                          try {
-                            await worldApi.updatePrompt(currentWorld.id, editingPrompt);
-                            setCurrentWorld({ ...currentWorld, basePrompt: editingPrompt });
-                            setShowPromptEditor(false);
-                            alert('Промпт мира обновлён!');
-                          } catch (e) {
-                            console.error(e);
-                            alert('Ошибка сохранения промпта');
-                          }
-                        }}
-                      >
-                        💾 Сохранить
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
+            {showPromptEditor && currentGame && (
+              <InstructionsEditor
+                gameId={currentGame.id}
+                world={currentWorld}
+                onClose={() => setShowPromptEditor(false)}
+                onSaved={instructions => setCurrentWorld({ ...currentWorld, ...instructions })}
+              />
             )}
           </div>
         </div>
@@ -958,11 +1119,7 @@ function App() {
                 difficulty,
               });
 
-              const game = await gameApi.get(gameResponse.game_id);
-              setCurrentGame(game);
-              setCurrentWorld(game.world);
-              setSelectedRegion(actualRegionId);
-              setCurrentView('game');
+              enterGame(await gameApi.get(gameResponse.game_id));
             } catch (e) {
               console.error('[Game] Failed to generate world:', e);
               alert('Failed to generate world. Please try again.');

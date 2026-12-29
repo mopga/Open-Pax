@@ -22,7 +22,7 @@ const HISTORY_LIMIT = 20;
 export const AdvisorChat: React.FC<AdvisorChatProps> = ({ gameId }) => {
   const {
     advisorMessages, advisorStreaming,
-    addAdvisorMessage, appendToLastAdvisorMessage, setAdvisorStreaming,
+    addAdvisorMessage, appendAdvisorToken, setAdvisorStreaming,
   } = useChatStore();
 
   const [inputText, setInputText] = useState('');
@@ -46,18 +46,21 @@ export const AdvisorChat: React.FC<AdvisorChatProps> = ({ gameId }) => {
       .map(m => ({ role: m.role, content: m.content }));
 
     addAdvisorMessage({ role: 'user', content: text });
-    addAdvisorMessage({ role: 'assistant', content: '' });
+    const requestId = crypto.randomUUID();
+    addAdvisorMessage({ role: 'assistant', content: '', requestId });
     setAdvisorStreaming(true);
 
     try {
       await advisorApi.askStream(gameId, text, history, (token) => {
-        appendToLastAdvisorMessage(token);
+        appendAdvisorToken(requestId, token);
       });
     } catch (e) {
       console.error('[AdvisorChat] Ошибка запроса к советнику:', e);
-      appendToLastAdvisorMessage('⚠️ Советник сейчас недоступен. Попробуйте позже.');
+      appendAdvisorToken(requestId, '\n⚠️ Ответ не завершён. Попробуйте позже.');
     } finally {
-      setAdvisorStreaming(false);
+      if (useChatStore.getState().advisorMessages.some(m => m.requestId === requestId)) {
+        setAdvisorStreaming(false);
+      }
     }
   };
 

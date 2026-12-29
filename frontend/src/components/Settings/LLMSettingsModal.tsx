@@ -45,6 +45,9 @@ interface FormState {
   lightPriceIn: string;
   lightPriceOut: string;
   contextLength: string;
+  maxTokens: string;
+  timeoutSeconds: string;
+  jsonMode: boolean;
   budget: string;
 }
 
@@ -58,6 +61,15 @@ function numStr(n: number | undefined): string {
   return n === undefined || n === null ? '' : String(n);
 }
 
+function isLocalUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname;
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 function formFromPreset(preset: ProviderPreset): FormState {
   return {
     presetId: preset.id,
@@ -69,6 +81,9 @@ function formFromPreset(preset: ProviderPreset): FormState {
     billing: preset.billing,
     priceIn: '', priceOut: '', lightPriceIn: '', lightPriceOut: '',
     contextLength: numStr(preset.contextLength),
+    maxTokens: '',
+    timeoutSeconds: preset.billing === 'local' ? '600' : '',
+    jsonMode: preset.billing === 'local',
     budget: '',
   };
 }
@@ -89,6 +104,9 @@ function formFromView(view: LLMSettingsView): FormState {
     lightPriceIn: numStr(s.lightPricing?.inputPerM),
     lightPriceOut: numStr(s.lightPricing?.outputPerM),
     contextLength: numStr(s.contextLength),
+    maxTokens: numStr(s.maxTokens),
+    timeoutSeconds: numStr(s.timeoutMs === undefined ? undefined : s.timeoutMs / 1000),
+    jsonMode: s.jsonMode ?? false,
     budget: numStr(s.budgetPerGameUsd),
   };
 }
@@ -111,6 +129,9 @@ function toInput(f: FormState): LLMSettingsInput {
     ...(f.billing === 'payg' && f.lightModel.trim() && priceFrom(f.lightPriceIn, f.lightPriceOut)
       ? { lightPricing: priceFrom(f.lightPriceIn, f.lightPriceOut) } : {}),
     ...(f.contextLength.trim() ? { contextLength: Number(f.contextLength) } : {}),
+    ...(f.maxTokens.trim() ? { maxTokens: Number(f.maxTokens) } : {}),
+    ...(f.timeoutSeconds.trim() ? { timeoutMs: Number(f.timeoutSeconds) * 1000 } : {}),
+    jsonMode: f.jsonMode,
     ...(f.budget.trim() ? { budgetPerGameUsd: Number(f.budget) } : {}),
   };
 }
@@ -383,6 +404,47 @@ export function LLMSettingsModal({ onClose, onSaved, onboarding }: LLMSettingsMo
                 </label>
               )}
             </div>
+
+            <div className="llm-row">
+              <label className="llm-field">
+                <span className="llm-label">Лимит генерации, токенов</span>
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={form.maxTokens}
+                  placeholder="16384"
+                  onChange={e => update({ maxTokens: e.target.value })}
+                />
+                <span className="llm-hint">Если ответ заканчивается с finish_reason=length, увеличьте лимит.</span>
+              </label>
+              <label className="llm-field">
+                <span className="llm-label">Таймаут ответа, секунд</span>
+                <input
+                  type="number"
+                  min={5}
+                  step={1}
+                  value={form.timeoutSeconds}
+                  placeholder={form.billing === 'local' || isLocalUrl(form.baseUrl) ? '600' : '120'}
+                  onChange={e => update({ timeoutSeconds: e.target.value })}
+                />
+                <span className="llm-hint">Время на весь ответ, включая потоковую генерацию. Пусто — 600 с для локальной модели, 120 с для API.</span>
+              </label>
+            </div>
+
+            <label className="llm-toggle">
+              <input
+                type="checkbox"
+                checked={form.jsonMode}
+                onChange={e => update({ jsonMode: e.target.checked })}
+              />
+              <span>
+                <span className="llm-label">Строгий JSON</span>
+                <span className="llm-hint">
+                  Запрашивать у модели структурированный ответ. Полезно для Ollama, llama.cpp и LM Studio; выключите, если сервер не поддерживает этот параметр.
+                </span>
+              </span>
+            </label>
 
             {form.billing === 'payg' && (
               <div className="llm-field">

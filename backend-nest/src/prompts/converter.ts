@@ -88,15 +88,16 @@ ${vars.LANGUAGE === 'russian' ? 'Отвечай на русском.' : 'Отв�
 VERY IMPORTANT: Отвечай ТОЛЬКО валидным JSON.`;
 }
 
-export function parseConverterResponse(text: string): ConvertedAction {
+export function parseConverterResponse(text: string, original?: string): ConvertedAction {
   try {
-    const parsed = parseJsonLoose<any>(text);
+    const parsed = parseJsonLoose<any>(text, { repairTruncated: false });
+    if (typeof parsed?.text !== 'string' || !parsed.text.trim()) throw new Error('Missing action text');
 
     return {
       type: parsed.type === 'chat' ? 'chat' : 'action',
-      text: parsed.text || text,
-      targetPolity: parsed.targetPolity,
-      chatMessage: parsed.chatMessage,
+      text: parsed.text,
+      targetPolity: typeof parsed.targetPolity === 'string' ? parsed.targetPolity : undefined,
+      chatMessage: typeof parsed.chatMessage === 'string' ? parsed.chatMessage : undefined,
     };
   } catch (e) {
     console.error('[PARSER] Failed to parse converter response:', e);
@@ -104,7 +105,7 @@ export function parseConverterResponse(text: string): ConvertedAction {
     // Fallback: вернуть как действие
     return {
       type: 'action',
-      text: text.substring(0, 650),
+      text: original ?? text.substring(0, 650),
     };
   }
 }

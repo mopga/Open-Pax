@@ -8,8 +8,8 @@
  * Заодно нативный ответ даёт точные счётчики токенов (prompt_eval_count/eval_count).
  */
 
-import { postJson } from './http';
-import { LLMError, type LLMGenerateOptions, type LLMProvider, type LLMResponse, type LLMUsage } from './types';
+import { parseStreamChunk, postJson, responseLines } from './http';
+import { DEFAULT_MAX_TOKENS, LLMError, type LLMGenerateOptions, type LLMProvider, type LLMResponse, type LLMUsage } from './types';
 
 export interface OllamaOptions {
   /** http://localhost:11434 (суффикс /v1 или /api отбрасывается) */
@@ -62,7 +62,7 @@ export class OllamaProvider implements LLMProvider {
       options: {
         num_ctx: this.contextLength,
         temperature: options.temperature ?? 0.7,
-        num_predict: options.maxTokens ?? 4096,
+        num_predict: options.maxTokens ?? DEFAULT_MAX_TOKENS,
       },
     };
   }
@@ -77,8 +77,13 @@ export class OllamaProvider implements LLMProvider {
     let data: any;
     try {
       data = await res.json();
-    } catch {
+    } catch (error) {
+      if (error instanceof LLMError) throw error;
       throw new LLMError(`${this.name}: невалидный JSON в ответе`, { provider: this.name, retriable: true });
+    }
+    if (data?.done === false || (data?.done_reason !== undefined && data.done_reason !== 'stop')) {
+      const suffix = data.done_reason === 'length' ? '; ответ обрезан, увеличьте maxTokens' : '';
+      throw new LLMError(`${this.name}: генерация прервана (done_reason: ${String(data.done_reason)})${suffix}`, { provider: this.name });
     }
     const content = data?.message?.content;
     if (typeof content !== 'string' || content.length === 0) {
@@ -92,7 +97,7 @@ export class OllamaProvider implements LLMProvider {
   async stream(
     system: string,
     user: string,
-    onToken: (charsSoFar: number) => void,
+    onToken: (charsSoFar: number, delta?: string) => void,
     options: LLMGenerateOptions = {}
   ): Promise<LLMResponse> {
     const res = await postJson(
@@ -101,46 +106,30 @@ export class OllamaProvider implements LLMProvider {
       this.buildBody(system, user, options, true),
       { timeoutMs: this.timeoutMs, retries: this.retries, providerName: this.name, stream: true }
     );
-    if (!res.body) {
-      throw new LLMError(`${this.name}: стриминг не поддерживается ответом`, { provider: this.name, retriable: true });
-    }
-
-    // Нативный стрим Ollama — NDJSON: по объекту на строку, последний с done=true и счётчиками
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
     let content = '';
     let usage: LLMUsage | undefined;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          try {
-            const chunk = JSON.parse(line);
-            if (chunk?.error) {
-              throw new LLMError(`${this.name}: ${String(chunk.error).substring(0, 200)}`, { provider: this.name });
-            }
-            const delta = chunk?.message?.content;
-            if (typeof delta === 'string' && delta.length > 0) {
-              content += delta;
-              onToken(content.length);
-            }
-            if (chunk?.done) usage = usageFrom(chunk) ?? usage;
-          } catch (e) {
-            if (e instanceof LLMError) throw e;
-            /* неполная строка — пропускаем */
-          }
-        }
+    let doneReason: unknown;
+    let done = false;
+    for await (const line of responseLines(res, this.name)) {
+      if (!line) continue;
+      const chunk = parseStreamChunk(line, this.name);
+      const delta = chunk.message?.content;
+      if (typeof delta === 'string' && delta.length > 0) {
+        content += delta;
+        onToken(content.length, delta);
       }
-    } finally {
-      reader.releaseLock();
+      if (chunk.done === true) {
+        done = true;
+        doneReason = chunk.done_reason;
+        usage = usageFrom(chunk);
+        break;
+      }
     }
 
+    if (!done || (doneReason !== undefined && doneReason !== 'stop')) {
+      const suffix = doneReason === 'length' ? '; ответ обрезан, увеличьте maxTokens' : '';
+      throw new LLMError(`${this.name}: генерация прервана (done_reason: ${String(doneReason ?? 'нет final-чанка')})${suffix}`, { provider: this.name, retriable: !done });
+    }
     if (content.length === 0) {
       throw new LLMError(`${this.name}: пустой стрим от модели`, { provider: this.name, retriable: true });
     }

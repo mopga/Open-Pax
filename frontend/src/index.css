@@ -28,6 +28,7 @@ body {
 }
 
 .game-container {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -651,6 +652,54 @@ body {
   cursor: not-allowed;
 }
 
+.manual-action-toolbar {
+  display: flex;
+  gap: 7px;
+}
+
+.manual-action-toolbar button {
+  min-width: 0;
+  padding: 7px 9px;
+  font-size: 0.76rem;
+  white-space: nowrap;
+}
+
+.btn-enhance-action,
+.btn-voice-action {
+  color: #d6d6e2;
+  background: #20202a;
+  border: 1px solid #383844;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.btn-enhance-action:disabled,
+.btn-voice-action:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.btn-voice-action.active {
+  color: #ffb4c2;
+  border-color: #8b3550;
+}
+
+.manual-action-toolbar .btn-add-pending {
+  margin-left: auto;
+}
+
+.action-input-error {
+  color: #ffb4c2;
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+@media (max-width: 480px) {
+  .manual-action-toolbar {
+    flex-wrap: wrap;
+  }
+}
+
 .suggestions-footer {
   padding: 12px;
   border-top: 1px solid #2a2a3a;
@@ -803,8 +852,8 @@ body {
 }
 
 .live-event-sequence {
-  position: fixed;
-  top: 64px;
+  position: absolute;
+  top: 76px;
   left: 50%;
   z-index: 80;
   width: min(520px, calc(100vw - 32px));
@@ -1049,7 +1098,8 @@ body {
   border-radius: 10px;
   padding: 10px 16px;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
-  max-width: 80%;
+  width: max-content;
+  max-width: calc(100% - 24px);
 }
 
 .turn-progress-text {
@@ -1075,6 +1125,45 @@ body {
 .btn-intervene:hover {
   background: #4d2838;
   border-color: #ff8ba0;
+}
+
+.turn-error-banner {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1400;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  padding: 12px 16px;
+  color: #f0d9de;
+  background: rgba(26, 26, 34, 0.98);
+  border: 1px solid #8b3550;
+  border-radius: 10px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+}
+
+.turn-error-text {
+  min-width: 0;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.turn-error-retry {
+  flex: none;
+  padding: 7px 12px;
+  color: #fff;
+  background: #667eea;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.turn-error-retry:hover {
+  background: #778ef0;
 }
 
 /* Этап 2: выбор сложности */
@@ -2207,6 +2296,14 @@ body {
     font-size: 0.85rem;
   }
 
+  .hud-usage {
+    display: none;
+  }
+
+  .hud-turn-badge {
+    flex: none;
+  }
+
   .hud-date-display {
     padding: 0 6px;
     font-size: 0.82rem;
@@ -3059,5 +3156,535 @@ body {
 @media (max-width: 1280px) {
   .hud-usage-sub {
     display: none;
+  }
+}
+
+.instructions-editor {
+  width: min(900px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.instructions-world {
+  color: #888898;
+  font-size: 0.78rem;
+}
+
+.prompt-slot-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 18px;
+  border-bottom: 1px solid #2a2a34;
+}
+
+.prompt-slot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  color: #aaaab8;
+  background: #1a1a24;
+  border: 1px solid #333340;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.prompt-slot.active {
+  color: #fff;
+  background: rgba(102, 126, 234, 0.2);
+  border-color: #667eea;
+}
+
+.prompt-slot span {
+  color: #91a0ff;
+  font-size: 0.65rem;
+}
+
+.prompt-slot-body {
+  padding: 14px 18px;
+}
+
+.prompt-slot-description {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 10px;
+  color: #92929f;
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+
+.prompt-slot-description strong {
+  color: #e5e5ed;
+}
+
+.instructions-textarea {
+  min-height: min(390px, 48vh);
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.prompt-slot:focus-visible {
+  outline: 2px solid #91a0ff;
+  outline-offset: 2px;
+}
+
+.landing-games-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.landing-hidden-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #a0a0b0;
+  font-size: 0.85rem;
+}
+
+.landing-hidden-toggle input {
+  accent-color: #667eea;
+}
+
+.landing-games-error {
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  color: #ffb4c2;
+  border-left: 3px solid #8b3550;
+  background: rgba(139, 53, 80, 0.14);
+}
+
+.landing-games-empty {
+  grid-column: 1 / -1;
+  padding: 18px 0;
+  color: #8f8fa0;
+}
+
+.landing-game-card {
+  position: relative;
+}
+
+.landing-game-card.hidden {
+  opacity: 0.62;
+}
+
+.landing-game-world {
+  padding-left: 9px;
+  color: #aaaabc;
+  border-left: 3px solid;
+  font-size: 0.78rem;
+}
+
+.landing-game-title-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.landing-game-menu-toggle {
+  padding: 0 7px 5px;
+  color: #aaaabc;
+  background: none;
+  border: 1px solid #383844;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.landing-game-menu {
+  position: absolute;
+  top: 48px;
+  right: 16px;
+  z-index: 5;
+  display: grid;
+  min-width: 170px;
+  overflow: hidden;
+  background: #1a1a24;
+  border: 1px solid #383844;
+  border-radius: 8px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+}
+
+.landing-game-menu button {
+  padding: 9px 12px;
+  color: #d8d8e2;
+  text-align: left;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.landing-game-menu button:hover {
+  background: rgba(102, 126, 234, 0.12);
+}
+
+.landing-game-menu .danger {
+  color: #ff9cae;
+}
+
+.landing-game-card button:focus-visible,
+.landing-hidden-toggle:focus-within {
+  outline: 2px solid #91a0ff;
+  outline-offset: 2px;
+}
+
+.hud-timeline-warning {
+  margin-top: 10px;
+  color: #e5bd72;
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+
+.llm-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.llm-toggle input {
+  margin-top: 3px;
+  accent-color: #667eea;
+}
+
+.llm-toggle > span {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.llm-toggle:focus-within {
+  outline: 2px solid #91a0ff;
+  outline-offset: 4px;
+}
+
+/* Дипломатия: рабочая панель поверх карты, как в оригинальном игровом HUD */
+.diplomacy-panel {
+  position: fixed;
+  left: 20px;
+  bottom: 80px;
+  z-index: 940;
+  display: flex;
+  flex-direction: column;
+  width: min(430px, calc(100vw - 40px));
+  height: min(700px, calc(100vh - 120px));
+  overflow: hidden;
+  color: #e5e5ed;
+  background: rgba(20, 20, 26, 0.98);
+  border: 1px solid #33333f;
+  border-radius: 12px;
+  box-shadow: 0 18px 54px rgba(0, 0, 0, 0.55);
+}
+
+.diplomacy-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid #2a2a34;
+}
+
+.diplomacy-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.diplomacy-heading h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 1rem;
+}
+
+.diplomacy-heading span {
+  display: block;
+  margin-top: 4px;
+  color: #8f8f9d;
+  font-size: 0.78rem;
+  line-height: 1.35;
+}
+
+.diplomacy-back {
+  padding: 0 4px;
+  color: #b8b8c8;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  font-size: 1.2rem;
+}
+
+.diplomacy-search {
+  box-sizing: border-box;
+  width: calc(100% - 32px);
+  margin: 12px 16px 0;
+  padding: 9px 11px;
+  color: #f0f0f8;
+  background: #11111a;
+  border: 1px solid #33333f;
+  border-radius: 7px;
+}
+
+.diplomacy-country-list,
+.diplomacy-chat-list,
+.diplomacy-messages {
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-color: #3c3c4a transparent;
+}
+
+.diplomacy-country-list {
+  flex: 1;
+  margin-top: 10px;
+  padding: 0 10px 12px;
+}
+
+.diplomacy-country {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 8px;
+  cursor: pointer;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+}
+
+.diplomacy-country:hover {
+  background: rgba(102, 126, 234, 0.08);
+}
+
+.diplomacy-country input {
+  accent-color: #667eea;
+}
+
+.diplomacy-country-color {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.diplomacy-footer {
+  padding: 12px 16px 16px;
+  border-top: 1px solid #2a2a34;
+}
+
+.diplomacy-primary,
+.diplomacy-composer-actions button,
+.diplomacy-chat-actions button {
+  padding: 8px 12px;
+  color: #d8d8e2;
+  background: #23232d;
+  border: 1px solid #383844;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.diplomacy-primary {
+  color: #fff;
+  background: #667eea;
+  border-color: #667eea;
+}
+
+.diplomacy-footer .diplomacy-primary {
+  width: 100%;
+}
+
+.diplomacy-primary:hover,
+.diplomacy-composer-actions button:hover,
+.diplomacy-chat-actions button:hover {
+  filter: brightness(1.12);
+}
+
+.diplomacy-panel button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.diplomacy-panel button:focus-visible,
+.diplomacy-panel input:focus-visible,
+.diplomacy-panel textarea:focus-visible {
+  outline: 2px solid #91a0ff;
+  outline-offset: 2px;
+}
+
+.diplomacy-error {
+  margin: 10px 16px 0;
+  padding: 9px 11px;
+  color: #ffb4c2;
+  background: rgba(139, 53, 80, 0.18);
+  border-left: 3px solid #8b3550;
+  font-size: 0.84rem;
+}
+
+.diplomacy-list-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  color: #8f8f9d;
+  font-size: 0.78rem;
+}
+
+.diplomacy-chat-list {
+  flex: 1;
+  padding: 0 16px 16px;
+}
+
+.diplomacy-chat-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: 13px 4px;
+  text-align: left;
+  color: inherit;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid #2a2a34;
+  cursor: pointer;
+}
+
+.diplomacy-chat-item:hover {
+  background: rgba(102, 126, 234, 0.07);
+}
+
+.diplomacy-chat-title {
+  font-weight: 650;
+}
+
+.diplomacy-chat-participants,
+.diplomacy-chat-last {
+  overflow: hidden;
+  color: #92929f;
+  font-size: 0.78rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diplomacy-empty {
+  padding: 28px 18px;
+  color: #858592;
+  text-align: center;
+  font-size: 0.88rem;
+  line-height: 1.5;
+}
+
+.diplomacy-chat-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid #2a2a34;
+}
+
+.diplomacy-chat-actions button {
+  padding: 5px 8px;
+  font-size: 0.76rem;
+}
+
+.diplomacy-chat-actions .danger {
+  color: #ff9cae;
+}
+
+.diplomacy-messages {
+  flex: 1;
+  padding: 14px 16px;
+}
+
+.diplomacy-message {
+  max-width: 88%;
+  margin-bottom: 12px;
+  padding: 9px 11px;
+  background: #22222c;
+  border-radius: 8px 8px 8px 2px;
+}
+
+.diplomacy-message.player {
+  margin-left: auto;
+  background: rgba(102, 126, 234, 0.22);
+  border-radius: 8px 8px 2px 8px;
+}
+
+.diplomacy-message-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+  color: #c9c9d5;
+  font-size: 0.75rem;
+}
+
+.diplomacy-message-meta time {
+  flex: none;
+  color: #777785;
+}
+
+.diplomacy-message p {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.diplomacy-waiting {
+  color: #92929f;
+  font-size: 0.8rem;
+}
+
+.diplomacy-composer {
+  padding: 12px 16px 16px;
+  border-top: 1px solid #2a2a34;
+}
+
+.diplomacy-composer textarea {
+  box-sizing: border-box;
+  width: 100%;
+  resize: vertical;
+  min-height: 66px;
+  max-height: 180px;
+  padding: 10px;
+  color: #f0f0f8;
+  background: #11111a;
+  border: 1px solid #33333f;
+  border-radius: 7px;
+}
+
+.diplomacy-composer-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 9px;
+}
+
+@media (max-width: 640px) {
+  .floating-advisor-panel,
+  .floating-advisor-panel.maximized {
+    left: 12px !important;
+    bottom: 68px !important;
+    width: calc(100vw - 24px) !important;
+    height: calc(100vh - 132px) !important;
+    max-height: none;
+  }
+
+  .floating-advisor-panel .resize-handle {
+    display: none;
+  }
+
+  .diplomacy-panel {
+    left: 12px;
+    bottom: 68px;
+    width: calc(100vw - 24px);
+    height: calc(100vh - 132px);
+  }
+
+  .turn-error-banner {
+    align-items: stretch;
+    flex-direction: column;
   }
 }

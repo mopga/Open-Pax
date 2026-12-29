@@ -362,7 +362,9 @@ export const MapboxMapView: React.FC<MapboxMapViewProps> = ({
       // Офлайн-рельеф — только если тайлы собраны (npm run map:relief)
       fetch('/tiles/relief/0/0/0.webp', { method: 'HEAD' })
         .then(res => {
-          if (!res.ok || !map.current || map.current.getSource(RELIEF_SOURCE)) return;
+          // Vite может вернуть index.html со статусом 200 вместо отсутствующего тайла.
+          if (!res.ok || !res.headers.get('content-type')?.startsWith('image/')) return;
+          if (map.current !== m || m.getSource(RELIEF_SOURCE)) return;
           map.current.addSource(RELIEF_SOURCE, {
             type: 'raster',
             tiles: [`${window.location.origin}/tiles/relief/{z}/{x}/{y}.webp`],

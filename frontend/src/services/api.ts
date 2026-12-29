@@ -7,13 +7,14 @@ import type {
   CreateGameRequest,
   CreateGameResponse,
   Game,
+  WorldInstructions,
   WorldTemplate
 } from '../types';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000/api';
 
 
-class ApiError extends Error {
+export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
     this.name = 'ApiError';
@@ -37,7 +38,14 @@ async function fetchApi<T>(
   if (!response.ok) {
     const errorText = await response.text();
     console.error('[API Error]', response.status, endpoint, errorText);
-    throw new ApiError(response.status, `API Error: ${response.statusText} - ${errorText}`);
+    let message = `Ошибка сервера (HTTP ${response.status})`;
+    try {
+      const data = JSON.parse(errorText);
+      if (typeof data?.error === 'string' && data.error) message = data.error;
+    } catch {
+      if (errorText.trim()) message = errorText;
+    }
+    throw new ApiError(response.status, message);
   }
   
   return response.json();
@@ -169,6 +177,14 @@ export const gameApi = {
     });
   },
 
+  updateInstructions: (gameId: string, input: WorldInstructions): Promise<WorldInstructions> =>
+    fetchApi(`/games/${gameId}/instructions`, { method: 'PUT', body: JSON.stringify(input) }),
+
+  enhanceAction: (gameId: string, text: string): Promise<{ text: string }> =>
+    fetchApi(`/games/${gameId}/enhance-action`, {
+      method: 'POST', body: JSON.stringify({ text }),
+    }),
+
   /**
    * Этап 2: откат на ход назад
    */
@@ -183,6 +199,93 @@ export const gameApi = {
     return fetchApi(`/games/${gameId}/intervene`, { method: 'POST' });
   },
 
+};
+
+// ============================================================================
+// Games Hub API — текущие кампании, а не только ручные сохранения
+// ============================================================================
+
+export interface GameSummary {
+  id: string;
+  name: string;
+  worldId: string;
+  worldName: string;
+  currentTurn: number;
+  currentDate: string;
+  difficulty: string;
+  status: string;
+  hidden: boolean;
+  updatedAt: string;
+  playerPolityId?: string;
+  playerName?: string;
+  playerColor?: string;
+}
+
+export const gamesHubApi = {
+  list: (): Promise<{ games: GameSummary[] }> => fetchApi('/games'),
+
+  update: (gameId: string, input: { name?: string; hidden?: boolean }): Promise<{ game: GameSummary }> =>
+    fetchApi(`/games/${gameId}`, { method: 'PATCH', body: JSON.stringify(input) }),
+
+  duplicate: (gameId: string): Promise<{ gameId: string }> =>
+    fetchApi(`/games/${gameId}/duplicate`, { method: 'POST', body: JSON.stringify({}) }),
+
+  remove: (gameId: string): Promise<{ ok: true }> =>
+    fetchApi(`/games/${gameId}`, { method: 'DELETE' }),
+};
+
+// ============================================================================
+// Diplomacy API — личные и групповые чаты, влияющие на следующий ход
+// ============================================================================
+
+export interface DiplomaticMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  role: 'player' | 'polity';
+  content: string;
+  createdAt: string;
+}
+
+export interface DiplomaticChat {
+  id: string;
+  title: string;
+  participantIds: string[];
+  createdAt: string;
+  updatedAt: string;
+  messages: DiplomaticMessage[];
+}
+
+export const diplomacyApi = {
+  list: (gameId: string): Promise<{ chats: DiplomaticChat[] }> =>
+    fetchApi(`/games/${gameId}/chats`),
+
+  create: (gameId: string, participantIds: string[]): Promise<{ chat: DiplomaticChat }> =>
+    fetchApi(`/games/${gameId}/chats`, {
+      method: 'POST', body: JSON.stringify({ participantIds }),
+    }),
+
+  update: (
+    gameId: string,
+    chatId: string,
+    input: { title?: string; participantIds?: string[] },
+  ): Promise<{ chat: DiplomaticChat }> =>
+    fetchApi(`/games/${gameId}/chats/${chatId}`, {
+      method: 'PATCH', body: JSON.stringify(input),
+    }),
+
+  remove: (gameId: string, chatId: string): Promise<{ ok: true }> =>
+    fetchApi(`/games/${gameId}/chats/${chatId}`, { method: 'DELETE' }),
+
+  send: (gameId: string, chatId: string, content: string): Promise<{ chat: DiplomaticChat }> =>
+    fetchApi(`/games/${gameId}/chats/${chatId}/messages`, {
+      method: 'POST', body: JSON.stringify({ content }),
+    }),
+
+  speak: (gameId: string, chatId: string): Promise<{ chat: DiplomaticChat }> =>
+    fetchApi(`/games/${gameId}/chats/${chatId}/speak`, {
+      method: 'POST', body: JSON.stringify({}),
+    }),
 };
 
 // ============================================================================
@@ -235,6 +338,9 @@ export const advisorApi = {
       return data.reply;
     }
 
+    if (!response.ok && response.status !== 404 && response.status !== 405) {
+      throw new ApiError(response.status, 'Не удалось получить ответ советника');
+    }
     if (!response.ok || !response.body) {
       console.warn('[Advisor] Стрим вернул', response.status, '— fallback на POST /advisor');
       const data = await advisorApi.ask(gameId, message, history);
@@ -255,15 +361,8 @@ export const advisorApi = {
           onToken(chunk);
         }
       }
-    } catch (e) {
-      // Обрыв посреди потока: если ничего не получили — fallback, иначе отдаём то, что есть
-      if (!full) {
-        console.warn('[Advisor] Поток оборвался, fallback на POST /advisor:', e);
-        const data = await advisorApi.ask(gameId, message, history);
-        onToken(data.reply);
-        return data.reply;
-      }
-      console.warn('[Advisor] Поток оборвался на середине, используем частичный ответ:', e);
+    } finally {
+      reader.releaseLock();
     }
     return full;
   },
@@ -273,13 +372,17 @@ export const advisorApi = {
 // Saves API
 // ============================================================================
 
+export interface SaveSummary {
+  id: string;
+  game_id: string;
+  name: string;
+  current_turn: number;
+  current_date: string;
+  saved_at: string;
+}
+
 export const savesApi = {
-  /**
-   * Получить список сохранений
-   */
-  list: (): Promise<{ saves: any[] }> => {
-    return fetchApi('/saves');
-  },
+  list: (): Promise<{ saves: SaveSummary[] }> => fetchApi('/saves'),
 };
 
 
@@ -452,6 +555,9 @@ export interface PublicLLMSettings {
   pricing?: ModelPrice;
   lightPricing?: ModelPrice;
   contextLength?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
+  jsonMode?: boolean;
   budgetPerGameUsd?: number;
   hasApiKey: boolean;
   apiKeyMasked: string;
@@ -489,6 +595,9 @@ export interface LLMSettingsInput {
   pricing?: ModelPrice;
   lightPricing?: ModelPrice;
   contextLength?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
+  jsonMode?: boolean;
   budgetPerGameUsd?: number;
 }
 

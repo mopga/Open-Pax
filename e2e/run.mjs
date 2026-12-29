@@ -18,7 +18,7 @@ import { chromium } from 'playwright';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const SHOTS = path.resolve(process.cwd(), '..', 'docs', 'e2e');
+const SHOTS = process.env.E2E_SHOTS || path.resolve(import.meta.dirname, '..', 'docs', 'e2e');
 fs.mkdirSync(SHOTS, { recursive: true });
 
 const BASE = process.env.E2E_BASE || 'http://localhost:5173/';
@@ -39,7 +39,11 @@ const browser = await chromium.launch({ headless: true, executablePath: process.
 const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
 const pageErrors = [];
 page.on('dialog', async (d) => { log(`dialog: ${d.message().slice(0, 80)} → accept`); await d.accept(); });
-page.on('console', (m) => { if (m.type() === 'error') console.log(`[console.error] ${m.text().slice(0, 200)}`); });
+page.on('console', (m) => {
+  if (m.type() !== 'error') return;
+  console.log(`[console.error] ${m.text().slice(0, 200)}`);
+  if (m.text().includes('source image could not be decoded')) pageErrors.push(m.text());
+});
 page.on('pageerror', (e) => { pageErrors.push(String(e)); console.log(`[pageerror] ${String(e).slice(0, 300)}`); });
 
 let gameId = null;
@@ -78,7 +82,10 @@ const waitMapReady = async () => {
   await page.waitForFunction(() => {
     const m = window.__openPaxMap;
     const el = m?.getContainer();
-    return !!el && getComputedStyle(el).opacity === '1' && m.loaded();
+    // Сначала ждём видимый canvas и источник; фактическую окраску регионов
+    // отдельно проверяет mapState сразу после этой функции.
+    const canvas = el?.querySelector('canvas');
+    return !!el && !!canvas && getComputedStyle(el).opacity === '1' && !!m.getSource('regions');
   }, null, { timeout: 60000 });
   await page.waitForTimeout(1500);
 };
@@ -101,6 +108,23 @@ try {
   await page.goto(BASE, { waitUntil: 'networkidle', timeout: 30000 });
   await page.waitForSelector('.landing-cta', { timeout: 15000 });
   await shot(page, '01-landing.png');
+
+  // Настройка длины генерации видна и редактируется; не сохраняем тестовое
+  // значение, чтобы не менять подключение, выбранное для основного прогона.
+  await page.click('.landing-model-btn');
+  await page.waitForSelector('.llm-modal', { timeout: 5000 });
+  const maxTokensInput = page.locator('label.llm-field', { hasText: 'Лимит генерации' }).locator('input');
+  await maxTokensInput.waitFor({ timeout: 5000 });
+  check(await maxTokensInput.count() === 1 && await maxTokensInput.getAttribute('placeholder') === '16384', 'поле лимита генерации с дефолтом 16384');
+  await maxTokensInput.fill('14336');
+  check(await maxTokensInput.inputValue() === '14336', 'лимит генерации редактируется');
+  const timeoutInput = page.locator('label.llm-field', { hasText: 'Таймаут ответа' }).locator('input');
+  await timeoutInput.waitFor({ timeout: 5000 });
+  await timeoutInput.fill('720');
+  check(await timeoutInput.inputValue() === '720', 'таймаут ответа задаётся в секундах');
+  await shot(page, '01b-max-tokens.png');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.llm-modal', { state: 'detached', timeout: 5000 });
 
   // 2. Новая игра → пресеты
   await page.click('.landing-cta');
@@ -173,7 +197,13 @@ try {
   await page.click('.hud-timeline-panel button:has-text("1 месяц")');
   log('action submitted with 1 month period, waiting for turn…');
   await page.waitForSelector('.turn-progress-banner', { timeout: 30000 }).catch(() => log('banner not seen (fast turn?)'));
-  await page.waitForTimeout(5000);
+  const accessible = await page.evaluate(() => {
+    const button = document.querySelector('.btn-intervene');
+    if (!button) return null;
+    const rect = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  });
+  if (accessible !== null) check(accessible, 'кнопка Intervene доступна поверх карты');
   await shot(page, '08-turn-processing.png');
   await page.waitForSelector('.turn-progress-banner', { state: 'detached', timeout: TURN_TIMEOUT });
   await page.waitForTimeout(3000);
@@ -239,19 +269,31 @@ try {
   check(game3.turn === 2 && game3.date > game0.date, `тайм-скип: ход ${game3.turn}, дата ${game3.date}`);
 
   // 12. В меню → лендинг с сейвом → загрузка сейва
+  await page.click('button[title="Действия"]');
+  await page.click('.advisor-tab:has-text("Предложения")');
+  await page.fill('.manual-action-input textarea', 'Приказ из другой ветки');
+  await page.click('.btn-add-pending');
+  await page.fill('.manual-action-input textarea', 'Черновик из другой ветки');
   await page.click('button:has-text("← Меню")');
-  await page.waitForSelector('.landing-save-play', { timeout: 15000 });
+  const manualSave = page.locator('.landing-save-play:not(.landing-game-play)').first();
+  await manualSave.waitFor({ timeout: 15000 });
   await page.waitForTimeout(1000);
   await shot(page, '15-landing-with-save.png');
-  await page.locator('.landing-save-play').first().click();
+  const loaded = page.waitForResponse(r => r.request().method() === 'POST' && /\/api\/saves\/[^/]+\/load$/.test(r.url()));
+  await manualSave.click();
+  check((await loaded).ok(), 'вызвана загрузка ручного сохранения');
   await page.waitForSelector('.game-wrapper', { timeout: 60000 });
   await waitMapReady();
   await shot(page, '16-loaded-save.png');
   const map2 = await mapState();
   check(map2 && map2.colored >= map2.regions * 0.98 && map2.labels >= 10, 'карта загруженного сейва окрашена и подписана');
   check(await page.locator('.turn-number').innerText().then(t => t.includes('2')), 'сейв загружен на ходе 2');
-  check(await page.locator('.history-item').count() >= 1, 'история ходов восстановлена после загрузки сейва');
+  check(game1.date === (await fetchGame()).date, 'сейв вернул дату до отката');
+  check((await page.locator('.history-item').first().innerText()).includes('Ускорить атомный проект'), 'сейв вернул исходный приказ');
 
+  await page.click('button[title="Действия"]');
+  check(await page.locator('.pending-item').count() === 0, 'очередь из другой ветки сброшена');
+  check(await page.locator('.manual-action-input textarea').inputValue() === '', 'чужой черновик не перенесён');
   check(pageErrors.length === 0, `нет ошибок страницы (${pageErrors.length})`);
 } catch (e) {
   console.error(`[e2e] ERROR: ${e}`);

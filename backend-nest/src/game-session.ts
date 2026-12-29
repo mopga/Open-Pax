@@ -15,6 +15,8 @@ import { RegionResolver, PolityResolver, politiesFromRegions } from './utils/nam
 import { colorFromCode } from './utils/color';
 import { Difficulty, normalizeDifficulty } from './prompts/difficulty';
 import type { MapChange, SimulationEvent } from './prompts/types';
+import { chatRepository, type DiplomaticChat } from './repositories/chat.repository';
+import { getPromptOverride, OVERRIDABLE_MECHANICS, type PromptOverrides } from './prompts/override';
 
 export interface RegionState {
   id: string;
@@ -120,6 +122,45 @@ export interface SaveData {
   consolidatedUpTo?: number;
   /** Этап 2: сложность игры */
   difficulty?: Difficulty;
+  /** Дипломатические чаты; отсутствует в сейвах старого формата */
+  chats?: DiplomaticChat[];
+}
+
+export interface WorldInstructions {
+  basePrompt: string;
+  simulationRules: string;
+  prompts: PromptOverrides;
+}
+
+export class SessionBusyError extends Error {
+  readonly status = 409;
+  constructor() {
+    super('Игра занята — дождитесь завершения хода или ответа дипломата');
+    this.name = 'SessionBusyError';
+  }
+}
+
+interface SessionStateSnapshot {
+  currentTurn: number;
+  currentDate: string;
+  players: PlayerInfo[];
+  regions: [string, RegionState][];
+  polities: [string, PolityState][];
+  actions: ActionRecord[];
+  results: TurnResultRecord[];
+  consolidatedHistory: string;
+  consolidatedUpTo: number;
+  pendingActions: PendingAction[];
+  interveneRequested: boolean;
+  playerPolityId: string;
+  difficulty: Difficulty;
+}
+
+interface RewindSnapshot {
+  id: string;
+  turn: number;
+  date: string;
+  data: string;
 }
 
 export class GameSession {
@@ -200,12 +241,67 @@ export class GameSession {
       console.warn('[GameSession] Concurrent turn attempt rejected (lock held)');
       return null;
     }
+    return this.withExclusiveLock(fn);
+  }
+
+  assertIdle(): void {
+    if (this.isProcessing) throw new SessionBusyError();
+  }
+
+  /** Исключает смену ветки до завершения записи хода или ответа дипломата. */
+  async withExclusiveLock<T>(fn: () => Promise<T>): Promise<T> {
+    this.assertIdle();
     this.isProcessing = true;
     try {
       return await fn();
     } finally {
       this.isProcessing = false;
     }
+  }
+
+  /** Тот же mutex для синхронных save/load/rewind: ожидание здесь не нужно. */
+  private withSyncLock<T>(fn: () => T): T {
+    this.assertIdle();
+    this.isProcessing = true;
+    try {
+      return fn();
+    } finally {
+      this.isProcessing = false;
+    }
+  }
+
+  private captureState(): SessionStateSnapshot {
+    return structuredClone({
+      currentTurn: this.currentTurn,
+      currentDate: this.currentDate,
+      players: this.players,
+      regions: Array.from(this.regions.entries()),
+      polities: Array.from(this.polities.entries()),
+      actions: this.actions,
+      results: this.results,
+      consolidatedHistory: this.consolidatedHistory,
+      consolidatedUpTo: this.consolidatedUpTo,
+      pendingActions: this.pendingActions,
+      interveneRequested: this.interveneRequested,
+      playerPolityId: this.playerPolityId,
+      difficulty: this.difficulty,
+    });
+  }
+
+  private restoreState(snapshot: SessionStateSnapshot): void {
+    this.currentTurn = snapshot.currentTurn;
+    this.currentDate = snapshot.currentDate;
+    this.players = snapshot.players;
+    this.regions = new Map(snapshot.regions);
+    this.polities = new Map(snapshot.polities);
+    this.actions = snapshot.actions;
+    this.results = snapshot.results;
+    this.consolidatedHistory = snapshot.consolidatedHistory;
+    this.consolidatedUpTo = snapshot.consolidatedUpTo;
+    this.pendingActions = snapshot.pendingActions;
+    this.interveneRequested = snapshot.interveneRequested;
+    this.playerPolityId = snapshot.playerPolityId;
+    this.difficulty = snapshot.difficulty;
   }
 
   // SSE broadcaster for real-time updates
@@ -230,8 +326,12 @@ export class GameSession {
    * Broadcast event to SSE clients
    */
   private broadcast(type: string, data: any): void {
-    if (this.sseBroadcaster) {
+    if (!this.sseBroadcaster) return;
+    try {
       this.sseBroadcaster(type, data);
+    } catch (error) {
+      // SSE не участвует в commit: сбой подписчика не должен откатывать ход.
+      console.error(`[GameSession] SSE ${type} failed:`, error);
     }
   }
 
@@ -253,7 +353,7 @@ export class GameSession {
       currentTurn: this.currentTurn,
       difficulty: this.difficulty,
       consolidatedHistory: this.consolidatedHistory,
-      consolidationTail: this.llm.consolidation.keepRawTail,
+      consolidatedUpTo: this.consolidatedUpTo,
       world: {
         name: this.worldName,
         basePrompt: this.worldBasePrompt,
@@ -272,13 +372,14 @@ export class GameSession {
       playerPolityId: this.playerPolityId,
       actions: this.actions,
       results: this.results,
+      chatTranscripts: chatRepository.formatTranscripts(this.id),
     };
   }
 
   /**
    * Initialize session from existing world data
    */
-  async initialize(playerRegionId: string, playerName: string, playerColor: string = '#FF0000', difficulty?: string): Promise<string> {
+  initialize(playerRegionId: string, playerName: string, playerColor: string = '#FF0000', difficulty?: string, playerId?: string): string {
     // Load world from DB
     const world = worldRepository.findById(this.worldId);
     if (!world) throw new Error('World not found');
@@ -309,9 +410,9 @@ export class GameSession {
     // (unified polity-id convention: country code for templates).
     const playerPolityId = this.regions.get(playerRegionId)?.owner || 'player';
     this.playerPolityId = playerPolityId;
-    const playerId = shortId();
+    const id = playerId ?? shortId();
     this.players = [{
-      id: playerId,
+      id,
       name: playerName,
       regionId: playerRegionId,
       color: playerColor,
@@ -325,9 +426,9 @@ export class GameSession {
     this.currentDate = world.start_date || '1951-01-01';
 
     // Sync all regions to DB on init (ensure baseline is persisted)
-    await this.syncRegionsToDB();
+    this.syncRegionsToDB();
 
-    return playerId;
+    return id;
   }
 
   /**
@@ -831,7 +932,7 @@ export class GameSession {
    * Пишет владельца, цвет, имя и объекты: mapChanges меняют их в памяти,
    * а БД должна совпадать с памятью после рестарта.
    */
-  async syncRegionsToDB(): Promise<void> {
+  syncRegionsToDB(exactPolities: boolean = false): void {
     const updates = Array.from(this.regions.values()).map(region => ({
       id: region.id,
       owner: region.owner,
@@ -843,13 +944,24 @@ export class GameSession {
       objects: region.objects || [],
     }));
     worldRepository.updateRegionsBatch(updates);
-    worldRepository.upsertPolities(this.worldId, Array.from(this.polities.values()));
+    const polities = Array.from(this.polities.values());
+    if (exactPolities) worldRepository.replacePolities(this.worldId, polities);
+    else worldRepository.upsertPolities(this.worldId, polities);
+  }
+
+  /** Flush при остановке не должен сохранять наполовину применённый раунд. */
+  flush(): void {
+    this.withSyncLock(() => this.syncRegionsToDB());
   }
 
   /**
    * Save full session state to saves table
    */
   save(name: string): { saveId: string; currentTurn: number; currentDate: string } {
+    return this.withSyncLock(() => this.saveUnlocked(name));
+  }
+
+  private saveUnlocked(name: string): { saveId: string; currentTurn: number; currentDate: string } {
     const saveId = shortId();
 
     // Capture full region snapshot
@@ -864,6 +976,7 @@ export class GameSession {
       consolidatedHistory: this.consolidatedHistory,
       consolidatedUpTo: this.consolidatedUpTo,
       difficulty: this.difficulty,
+      chats: chatRepository.listByGame(this.id),
     };
 
     const stmt = db.prepare(`
@@ -889,39 +1002,57 @@ export class GameSession {
    * Load session from save data
    */
   loadFromSave(saveData: SaveData): void {
-    this.currentTurn = saveData.currentTurn;
-    this.currentDate = saveData.currentDate;
-    this.players = saveData.players || [];
+    this.withSyncLock(() => this.restoreFromSave(saveData));
+  }
 
-    // Restore regions
-    if (saveData.regions) {
-      this.regions = new Map(saveData.regions);
+  private restoreFromSave(saveData: SaveData): void {
+    const before = this.captureState();
+    try {
+      db.transaction(() => {
+        this.currentTurn = saveData.currentTurn;
+        this.currentDate = saveData.currentDate;
+        // В старых сейвах сессия генерировала второй ID для того же игрока.
+        // Владелец кампании и его страна постоянны, даже при потере региона.
+        this.players = gameRepository.getPlayers(this.id);
+        if (saveData.regions) this.regions = new Map(saveData.regions);
+        const player = this.players[0];
+        this.playerPolityId = player?.polityId
+          || (player ? this.regions.get(player.regionId)?.owner : undefined)
+          || 'player';
+        if (saveData.polities) {
+          this.polities = new Map(saveData.polities);
+        } else {
+          // В legacy-сейве нет реестра: БД содержит уже другое будущее.
+          // Имена берём из неё только для владельцев, реально есть в снапшоте.
+          this.loadPolities();
+          const owners = new Set(Array.from(this.regions.values()).map(region => region.owner));
+          this.polities = new Map(Array.from(this.polities.entries()).filter(([id]) => owners.has(id)));
+        }
+
+        this.actions = (saveData.actions ?? []).map(action =>
+          this.players.length === 1 ? { ...action, playerId: player.id } : action
+        );
+        this.results = saveData.results || [];
+        this.consolidatedHistory = saveData.consolidatedHistory || '';
+        this.consolidatedUpTo = saveData.consolidatedUpTo || 0;
+        this.difficulty = normalizeDifficulty(saveData.difficulty);
+        this.interveneRequested = false;
+        this.pendingActions = [];
+
+        gameRepository.updateTurnAndDate(this.id, this.currentTurn, this.currentDate);
+        gameRepository.updateConsolidation(this.id, this.consolidatedHistory, this.consolidatedUpTo);
+        gameRepository.replaceHistory(this.id, this.actions, this.results);
+        // Legacy-сейв не хранил чаты: это восстановление ветки без них,
+        // а не разрешение сохранить сообщения из более позднего будущего.
+        chatRepository.replaceForGame(this.id, saveData.chats ?? []);
+        this.syncRegionsToDB(true);
+        // Ручной сейв меняет ветку. Старый снимок нельзя использовать и после загрузки.
+        db.prepare("DELETE FROM saves WHERE game_id = ? AND name = '__rewind__'").run(this.id);
+      })();
+    } catch (error) {
+      this.restoreState(before);
+      throw error;
     }
-    // Реестр государств: из сейва; старые сейвы — из БД/регионов
-    if (saveData.polities) {
-      this.polities = new Map(saveData.polities);
-    } else {
-      this.loadPolities();
-    }
-
-    // Этап 2: история, консолидация, сложность (без них rewind терял контекст)
-    this.actions = saveData.actions || [];
-    this.results = saveData.results || [];
-    this.consolidatedHistory = saveData.consolidatedHistory || '';
-    this.consolidatedUpTo = saveData.consolidatedUpTo || 0;
-    this.difficulty = normalizeDifficulty(saveData.difficulty);
-    this.interveneRequested = false;
-    // Очередь — про «будущую» ветку времени, после отката она невалидна
-    this.pendingActions = [];
-
-    // Update game in DB
-    gameRepository.updateTurnAndDate(this.id, this.currentTurn, this.currentDate);
-    gameRepository.updateConsolidation(this.id, this.consolidatedHistory, this.consolidatedUpTo);
-    // История в БД — как в сейве (сейв мог быть сделан в другой ветке времени)
-    gameRepository.replaceHistory(this.id, this.actions, this.results);
-
-    // Sync restored regions to DB
-    this.syncRegionsToDB();
 
     console.log('[GameSession] Loaded from save, turn:', this.currentTurn);
   }
@@ -934,7 +1065,7 @@ export class GameSession {
    * Снапшот перед ходом — основа rewind. Хранится в saves под служебным
    * именем '__rewind__'; держим только один (последний) снапшот на игру.
    */
-  private saveRewindSnapshot(): void {
+  private createRewindSnapshot(): RewindSnapshot {
     const saveData: SaveData = {
       currentTurn: this.currentTurn,
       currentDate: this.currentDate,
@@ -946,15 +1077,22 @@ export class GameSession {
       consolidatedHistory: this.consolidatedHistory,
       consolidatedUpTo: this.consolidatedUpTo,
       difficulty: this.difficulty,
+      chats: chatRepository.listByGame(this.id),
     };
-    const id = shortId();
+    return {
+      id: shortId(),
+      turn: this.currentTurn,
+      date: this.currentDate,
+      data: JSON.stringify(saveData),
+    };
+  }
+
+  private persistRewindSnapshot(snapshot: RewindSnapshot): void {
     db.prepare(`
       INSERT INTO saves (id, game_id, name, current_turn, current_date, data, saved_at)
       VALUES (?, ?, '__rewind__', ?, ?, ?, ?)
-    `).run(id, this.id, this.currentTurn, this.currentDate, JSON.stringify(saveData), new Date().toISOString());
-
-    // Держим только последний rewind-снапшот
-    db.prepare("DELETE FROM saves WHERE game_id = ? AND name = '__rewind__' AND id != ?").run(this.id, id);
+    `).run(snapshot.id, this.id, snapshot.turn, snapshot.date, snapshot.data, new Date().toISOString());
+    db.prepare("DELETE FROM saves WHERE game_id = ? AND name = '__rewind__' AND id != ?").run(this.id, snapshot.id);
   }
 
   /**
@@ -963,6 +1101,10 @@ export class GameSession {
    * Возвращает новое состояние или null, если откатываться некуда.
    */
   rewind(): { turn: number; date: string } | null {
+    return this.withSyncLock(() => this.rewindUnlocked());
+  }
+
+  private rewindUnlocked(): { turn: number; date: string } | null {
     const save = db.prepare(
       "SELECT * FROM saves WHERE game_id = ? AND name = '__rewind__' ORDER BY saved_at DESC LIMIT 1"
     ).get(this.id) as any;
@@ -976,11 +1118,7 @@ export class GameSession {
       return null;
     }
 
-    this.loadFromSave(saveData);
-    // Результат откаченного хода записан с turn == восстановленному currentTurn
-    gameRepository.deleteAfterTurn(this.id, this.currentTurn - 1);
-    // Снапшот потреблён — повторный rewind подряд невозможен
-    db.prepare('DELETE FROM saves WHERE id = ?').run(save.id);
+    this.restoreFromSave(saveData);
 
     this.broadcast('turn_complete', {
       turn: this.currentTurn,
@@ -997,6 +1135,7 @@ export class GameSession {
 
   /** Есть ли куда откатиться (для UI-кнопки). */
   canRewind(): boolean {
+    if (this.isProcessing) return false;
     const row = db.prepare(
       "SELECT 1 FROM saves WHERE game_id = ? AND name = '__rewind__' LIMIT 1"
     ).get(this.id);
@@ -1008,6 +1147,7 @@ export class GameSession {
    * (оставшиеся события пачки будут откачены — просто не применятся).
    */
   requestIntervene(): void {
+    if (!this.isProcessing) return;
     this.interveneRequested = true;
     console.log('[GameSession] Intervene requested');
   }
@@ -1022,29 +1162,35 @@ export class GameSession {
     const cfg = this.llm.consolidation;
     const lastTurn = this.currentTurn - 1;
     if (lastTurn < cfg.startRound) return;
-    if (lastTurn - this.consolidatedUpTo < cfg.chunkSize) return;
+    // Сырой хвост никогда не входит в саммари: иначе он дублируется в промпте.
+    const consolidateThrough = lastTurn - cfg.keepRawTail;
+    if (consolidateThrough - this.consolidatedUpTo < cfg.chunkSize) return;
 
     const toSummarize = this.results.filter(
-      r => r.turn > this.consolidatedUpTo && r.turn <= lastTurn
+      r => r.turn > this.consolidatedUpTo && r.turn <= consolidateThrough
     );
     if (toSummarize.length === 0) return;
 
-    console.log(`[GameSession] Consolidating rounds ${this.consolidatedUpTo + 1}..${lastTurn} (${toSummarize.length} раундов)`);
+    console.log(`[GameSession] Consolidating rounds ${this.consolidatedUpTo + 1}..${consolidateThrough} (${toSummarize.length} раундов)`);
 
     const system = 'Ты — летописец стратегической игры. Сжимай историю, сохраняя факты.';
-    const user = `Ниже — летопись уже прожитых раундов стратегической игры (раунды ${this.consolidatedUpTo + 1}–${lastTurn}).
+    const user = `Ниже — летопись уже прожитых раундов стратегической игры (раунды ${this.consolidatedUpTo + 1}–${consolidateThrough}).
 ${this.consolidatedHistory ? `\n[Уже консолидированная ранняя история]\n${this.consolidatedHistory}\n` : ''}
 [Новые раунды для сжатия]
-${toSummarize.map(r => `Раунд ${r.turn}: ${r.narration}`).join('\n\n')}
+${toSummarize.map(r => {
+  const orders = this.actions.filter(action => action.turn === r.turn).map(action => action.text);
+  return `Раунд ${r.turn}:\n${orders.length > 0 ? `Приказы игрока: ${orders.join(' | ')}\n` : ''}Итог: ${r.narration}`;
+}).join('\n\n')}
 
 Сожми ВСЮ историю (старый конспект + новые раунды) в связный конспект до ~400 слов.
 Обязательно сохрани: смены владельцев регионов, войны и мирные договоры, союзы,
 ключевые решения игрока и их последствия. Не добавляй новых фактов.`;
 
-    const res = await this.llm.generate('consolidation', system, user, { temperature: 0.3, maxTokens: 2000 });
+    const res = await this.llm.generate('consolidation', system, user, { temperature: 0.3, maxTokens: 2000, jsonMode: false });
+    if (!res.content.trim()) throw new Error('Пустой ответ при консолидации истории');
+    gameRepository.updateConsolidation(this.id, res.content, consolidateThrough);
     this.consolidatedHistory = res.content;
-    this.consolidatedUpTo = lastTurn;
-    gameRepository.updateConsolidation(this.id, this.consolidatedHistory, this.consolidatedUpTo);
+    this.consolidatedUpTo = consolidateThrough;
     console.log('[GameSession] Consolidated history updated, length:', this.consolidatedHistory.length);
   }
 
@@ -1056,11 +1202,58 @@ ${toSummarize.map(r => `Раунд ${r.turn}: ${r.narration}`).join('\n\n')}
     return this.gameController.getAdvisorWithPrompts(gameData, message, history);
   }
 
+  /** Один ответ выбранной страны в дипломатическом чате. */
+  async getDiplomaticReply(chat: DiplomaticChat, speakerId: string): Promise<string> {
+    return this.promptEngine.getDiplomaticChatResponse(this.buildGameData(), chat, speakerId);
+  }
+
+  /** Улучшить формулировку приказа без добавления его в очередь или смены хода. */
+  async enhanceAction(text: string): Promise<string> {
+    const converted = await this.promptEngine.convertAction(this.buildGameData(), text);
+    return converted.type === 'chat' && converted.chatMessage ? converted.chatMessage : converted.text;
+  }
+
+  getWorldInstructions(): WorldInstructions {
+    const world = worldRepository.findById(this.worldId);
+    const prompts: PromptOverrides = {};
+    if (world?.prompts) {
+      try {
+        const parsed: unknown = JSON.parse(world.prompts);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const key of OVERRIDABLE_MECHANICS) {
+            const value = getPromptOverride(parsed as PromptOverrides, key);
+            if (value) prompts[key] = value;
+          }
+        }
+      } catch {
+        // Битая запись не блокирует игру: действуют встроенные промпты.
+      }
+    }
+    return {
+      basePrompt: this.worldBasePrompt,
+      simulationRules: this.worldSimulationRules ?? '',
+      prompts,
+    };
+  }
+
+  updateWorldInstructions(input: WorldInstructions): WorldInstructions {
+    this.assertIdle();
+    worldRepository.update(this.worldId, {
+      basePrompt: input.basePrompt,
+      simulationRules: input.simulationRules || null,
+      prompts: JSON.stringify(input.prompts),
+    });
+    this.worldBasePrompt = input.basePrompt;
+    this.worldSimulationRules = input.simulationRules || undefined;
+    this.llm.clearCache();
+    return input;
+  }
+
   /**
    * Streaming-вариант советника (Этап 3): токены приходят в onToken
    * (число символов накопленного ответа), возвращается полный текст.
    */
-  async getAdvisorStream(message: string, history: any[] = [], onToken: (chars: number) => void): Promise<string> {
+  async getAdvisorStream(message: string, history: any[] = [], onToken: (chars: number, delta?: string) => void): Promise<string> {
     const gameData = this.buildGameData();
     return this.gameController.getAdvisorStreamWithPrompts(gameData, message, history, onToken);
   }
@@ -1140,6 +1333,10 @@ ${toSummarize.map(r => `Раунд ${r.turn}: ${r.narration}`).join('\n\n')}
     actionsToProcess: PendingAction[],
     jumpDays: number = 30,
   ): Promise<ProcessedTurnResult> {
+    const stateBeforeTurn = this.captureState();
+    // Флаг принимается с самого начала генерации и больше не сбрасывается
+    // после ответа LLM; при Intervene будет применено не более первого события.
+    this.interveneRequested = false;
     for (const pending of actionsToProcess) pending.status = 'processing';
     console.log('[GameSession] Processing turn:', {
       actionCount: actionsToProcess.length,
@@ -1154,8 +1351,9 @@ ${toSummarize.map(r => `Раунд ${r.turn}: ${r.narration}`).join('\n\n')}
       const playerRegion = this.regions.get(player.regionId);
       if (!playerRegion) throw new Error('Player region not found');
 
-      // Этап 2: снапшот для rewind — ДО любых мутаций состояния
-      this.saveRewindSnapshot();
+      // Данные для rewind снимаются до мутаций, но записываются только
+      // вместе с успешным commit, чтобы ошибка не затирала прежний снапшот.
+      const rewindSnapshot = this.createRewindSnapshot();
 
       // jumpDays <= 0 — auto-jump «к следующему важному событию» (горизонт — год)
       const autoJump = jumpDays <= 0;
@@ -1188,12 +1386,11 @@ ${toSummarize.map(r => `Раунд ${r.turn}: ${r.narration}`).join('\n\n')}
 
       // События применяются ПО ОДНОМУ с SSE-рассылкой — между ними игрок
       // может нажать Intervene и откатить остаток пачки (Этап 2).
-      this.interveneRequested = false;
       const events = promptResult.events || [];
       const appliedEvents: typeof events = [];
       let intervened = false;
       for (let i = 0; i < events.length; i++) {
-        if (this.interveneRequested) {
+        if (this.interveneRequested && appliedEvents.length > 0) {
           intervened = true;
           break;
         }
@@ -1235,6 +1432,7 @@ ${toSummarize.map(r => `Раунд ${r.turn}: ${r.narration}`).join('\n\n')}
 
       // Record every submitted order under the SAME turn. Previously each
       // queued order created a separate turn and advanced the date again.
+      const newActions: ActionRecord[] = [];
       for (const pending of actionsToProcess) {
         const actionRecord: ActionRecord = {
           id: pending.id,
@@ -1244,40 +1442,27 @@ ${toSummarize.map(r => `Раунд ${r.turn}: ${r.narration}`).join('\n\n')}
           createdAt: pending.createdAt,
         };
         this.actions.push(actionRecord);
-        gameRepository.addAction({
-          id: actionRecord.id,
-          gameId: this.id,
-          playerId: player.id,
-          turn: this.currentTurn,
-          text: pending.text,
-        });
+        newActions.push(actionRecord);
       }
 
       // Create turn result (заголовки только ПРИМЕНЁННЫХ событий + voided)
       const llmEventHeadlines = appliedEvents.map((e: any) => e.headline).filter(Boolean);
       const voidedHeadlines = voided.map(v => `⊘ Отклонено: ${v.action}${v.reason ? ` — ${v.reason}` : ''}`);
       if (intervened) llmEventHeadlines.push('⏸ Симуляция прервана игроком (Intervene)');
+      const appliedNarration = appliedEvents
+        .map(event => `${event.headline}${event.description ? `\n${event.description}` : ''}`)
+        .join('\n\n');
+      const narration = intervened
+        ? `${appliedNarration || 'События не применялись.'}\n\nСимуляция остановлена игроком; остальные события отменены.`
+        : promptResult.narration;
       const turnResult: TurnResultRecord = {
         id: shortId(),
         turn: this.currentTurn,
-        narration: promptResult.narration,
+        narration,
         countryResponse: promptResult.convertedActions.map((a: any) => a.text).join('\n'),
         events: [...voidedHeadlines, ...llmEventHeadlines],
       };
       this.results.push(turnResult);
-
-      // Persist turn result to DB
-      gameRepository.addTurnResult({
-        id: turnResult.id,
-        gameId: this.id,
-        turn: this.currentTurn,
-        narration: turnResult.narration,
-        countryResponse: turnResult.countryResponse,
-        events: turnResult.events,
-      });
-
-      // Persist ALL region changes to DB
-      await this.syncRegionsToDB();
 
       // Remember the interval before advancing the shared world clock.
       const periodStart = this.currentDate;
@@ -1306,7 +1491,7 @@ ${toSummarize.map(r => `Раунд ${r.turn}: ${r.narration}`).join('\n\n')}
         this.currentDate = promptResult.targetDate;
       } else {
         const date = new Date(this.currentDate);
-        date.setDate(date.getDate() + timeJump);
+        date.setUTCDate(date.getUTCDate() + timeJump);
         this.currentDate = date.toISOString().split('T')[0];
       }
 
@@ -1321,15 +1506,22 @@ ${toSummarize.map(r => `Раунд ${r.turn}: ${r.narration}`).join('\n\n')}
         periodEnd: this.currentDate,
       };
 
-      // Real queued orders share this result. An autonomous time-skip has no
-      // PendingAction at all, so it cannot leak into player action history.
+      // Один commit: действие, итог, карта, государства, ход и дата либо
+      // сохраняются вместе, либо SQLite откатывает всё при любой ошибке.
+      db.transaction(() => {
+        for (const action of newActions) gameRepository.addAction({ ...action, gameId: this.id });
+        gameRepository.addTurnResult({ ...turnResult, gameId: this.id });
+        this.syncRegionsToDB();
+        this.persistRewindSnapshot(rewindSnapshot);
+        gameRepository.updateTurnAndDate(this.id, this.currentTurn, this.currentDate);
+      })();
+
+      // Статус меняется только после успешного commit. До него повторный
+      // запрос увидит те же приказы pending, а catch восстановит их снимок.
       for (const pending of actionsToProcess) {
         pending.status = 'completed';
         pending.result = processedTurn;
       }
-
-      // Persist turn and date to DB in single operation
-      gameRepository.updateTurnAndDate(this.id, this.currentTurn, this.currentDate);
 
       // Этап 2: консолидация истории — не должна ронять успешный ход
       try {
@@ -1355,7 +1547,9 @@ ${toSummarize.map(r => `Раунд ${r.turn}: ${r.narration}`).join('\n\n')}
         'Кратко (до 500 символов) прокомментируй итоги прошедшего периода для своего лидера',
         []
       )
-        .then(content => this.broadcast('advisor_proactive', { content }))
+        .then(content => {
+          if (this.results.at(-1) === turnResult) this.broadcast('advisor_proactive', { content });
+        })
         .catch(e => console.error('[GameSession] Proactive advisor failed:', e));
 
       console.log('[GameSession] Turn processed, new date:', this.currentDate);
@@ -1363,6 +1557,7 @@ ${toSummarize.map(r => `Раунд ${r.turn}: ${r.narration}`).join('\n\n')}
 
     } catch (e) {
       console.error('[GameSession] Error processing action:', e);
+      this.restoreState(stateBeforeTurn);
       for (const pending of actionsToProcess) pending.status = 'pending';
       throw e;
     }

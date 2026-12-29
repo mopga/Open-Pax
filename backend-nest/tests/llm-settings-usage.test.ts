@@ -91,11 +91,17 @@ describe('resolveSettings: ключ и валидация', () => {
   });
 
   it('локальный пресет не требует ключа и подставляет контекст по умолчанию', () => {
-    const s = resolveSettings({ presetId: 'ollama', model: 'qwen3:14b', baseUrl: 'http://localhost:11434/v1' }, null);
+    const s = resolveSettings({ presetId: 'ollama', model: 'qwen3:14b', baseUrl: 'http://localhost:11434/v1', maxTokens: 24576, timeoutMs: 720000 }, null);
     expect(s.provider).toBe('ollama');
     expect(s.baseUrl).toBe('http://localhost:11434');
     expect(s.billing).toBe('local');
     expect(s.contextLength).toBe(32768);
+    expect(s.maxTokens).toBe(24576);
+    expect(s.timeoutMs).toBe(720000);
+    expect(() => resolveSettings({ presetId: 'ollama', model: 'qwen3:14b', timeoutMs: 1000 }, null))
+      .toThrow(/Таймаут/);
+    expect(() => resolveSettings({ presetId: 'ollama', model: 'qwen3:14b', maxTokens: 0 }, null))
+      .toThrow(/Лимит генерации/);
   });
 
   it('отклоняет кривой адрес и отрицательную цену', () => {
@@ -115,13 +121,26 @@ describe('resolveSettings: ключ и валидация', () => {
 
 describe('applyUserSettings', () => {
   it('основная модель — для прыжка, лёгкая — для подсказок и конвертера', () => {
-    const cfg = applyUserSettings(makeConfig(), { ...SAVED, lightModel: 'deepseek-flash' });
+    const cfg = applyUserSettings(makeConfig(), { ...SAVED, lightModel: 'deepseek-flash', maxTokens: 24_576, timeoutMs: 720_000 });
     expect(cfg.source).toBe('settings');
     expect(cfg.mechanics.jump.model).toBe('deepseek-v4-pro');
 
     expect(cfg.mechanics.suggestions.model).toBe('deepseek-flash');
     expect(cfg.mechanics.converter.model).toBe('deepseek-flash');
     expect(cfg.mechanics.jump.apiKey).toBe(SAVED.apiKey);
+    expect(cfg.mechanics.jump.maxTokens).toBe(24_576);
+    expect(cfg.mechanics.suggestions.maxTokens).toBe(24_576);
+    expect(cfg.mechanics.jump.timeoutMs).toBe(720_000);
+    expect(cfg.mechanics.suggestions.timeoutMs).toBe(720_000);
+  });
+
+  it('custom OpenAI-compatible на loopback получает локальный timeout даже с billing=payg', () => {
+    const cfg = applyUserSettings(makeConfig(), {
+      ...SAVED,
+      presetId: 'custom', baseUrl: 'http://127.0.0.1:8085/v1', apiKey: '', billing: 'payg',
+      timeoutMs: undefined,
+    });
+    expect(cfg.mechanics.jump.timeoutMs).toBe(600_000);
   });
 });
 
@@ -260,7 +279,9 @@ describe('провайдеры: разбор usage', () => {
       ]);
     }));
     const p = new OpenAICompatibleProvider({ baseUrl: 'http://x/v1', model: 'm', retries: 0 });
-    const res = await p.stream('s', 'u', () => {});
+    const deltas: string[] = [];
+    const res = await p.stream('s', 'u', (_, delta) => { if (delta) deltas.push(delta); });
+    expect(deltas).toEqual(['Прив', 'ет']);
     expect(res.content).toBe('Привет');
     expect(res.usage).toEqual({ inputTokens: 12, outputTokens: 3 });
     expect(bodies).toHaveLength(2);

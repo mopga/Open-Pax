@@ -136,8 +136,12 @@ export class LLMRouter {
   async generate(mechanic: Mechanic, system: string, user: string, options?: LLMGenerateOptions): Promise<LLMResponse> {
     const cfg = this.config.mechanics[mechanic];
     // jsonMode из конфига механики, если вызов не задал его явно
-    const opts: LLMGenerateOptions = { ...options, jsonMode: options?.jsonMode ?? cfg.jsonMode ?? false };
-    const key = cfg.cache ? JSON.stringify([mechanic, system, user]) : null;
+    const opts: LLMGenerateOptions = {
+      ...options,
+      maxTokens: options?.maxTokens ?? cfg.maxTokens,
+      jsonMode: options?.jsonMode ?? cfg.jsonMode ?? false,
+    };
+    const key = cfg.cache ? JSON.stringify([mechanic, system, user, opts.maxTokens, opts.temperature, opts.jsonMode]) : null;
     if (key) {
       const hit = this.cache.get(key);
       if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
@@ -146,7 +150,7 @@ export class LLMRouter {
       }
     }
     const res = await this.tracked(mechanic, system, user, () => this.provider(mechanic).generate(system, user, opts));
-    if (key) {
+    if (key && cfg === this.config.mechanics[mechanic]) {
       if (this.cache.size >= CACHE_MAX) {
         const oldest = this.cache.keys().next().value;
         if (oldest !== undefined) this.cache.delete(oldest);
@@ -160,18 +164,22 @@ export class LLMRouter {
     mechanic: Mechanic,
     system: string,
     user: string,
-    onToken: (charsSoFar: number) => void,
+    onToken: (charsSoFar: number, delta?: string) => void,
     options?: LLMGenerateOptions,
   ): Promise<LLMResponse> {
     const cfg = this.config.mechanics[mechanic];
     const p = this.provider(mechanic);
-    const opts: LLMGenerateOptions = { ...options, jsonMode: options?.jsonMode ?? cfg.jsonMode ?? false };
+    const opts: LLMGenerateOptions = {
+      ...options,
+      maxTokens: options?.maxTokens ?? cfg.maxTokens,
+      jsonMode: options?.jsonMode ?? cfg.jsonMode ?? false,
+    };
     if (cfg.stream && p.stream) {
       const stream = p.stream.bind(p);
       return this.tracked(mechanic, system, user, () => stream(system, user, onToken, opts));
     }
     const res = await this.generate(mechanic, system, user, opts);
-    onToken(res.content.length);
+    onToken(res.content.length, res.content);
     return res;
   }
 

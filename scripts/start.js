@@ -59,7 +59,7 @@ function printBanner() {
 }
 
 // Start a process and log its output
-function startProcess(name, dir, cmd, args) {
+function startProcess(name, dir, cmd, args, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     log(`Starting ${name}...`);
 
@@ -67,21 +67,29 @@ function startProcess(name, dir, cmd, args) {
       cwd: dir,
       shell: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, FORCE_COLOR: 'true' }
+      env: { ...process.env, FORCE_COLOR: 'true', ...extraEnv }
     });
 
-    let ready = false;
+    let settled = false;
+    let timeout;
+
+    const rejectStart = (message) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      reject(new Error(message));
+    };
 
     proc.stdout.on('data', (data) => {
       const output = data.toString().trim();
       if (output) {
         log(`[${name.toUpperCase()}] ${output}`, name.toUpperCase());
-        if (!ready && (output.includes('listening') || output.includes('Local:') || output.includes('ready in'))) {
-          ready = true;
-          setTimeout(() => {
-            log(`${name} ready`);
-            resolve(proc);
-          }, 1000);
+        if (!settled && (output.includes('listening') || output.includes('Local:')
+          || output.includes('ready in') || output.includes('API running'))) {
+          settled = true;
+          clearTimeout(timeout);
+          log(`${name} ready`);
+          resolve(proc);
         }
       }
     });
@@ -98,22 +106,31 @@ function startProcess(name, dir, cmd, args) {
 
     proc.on('error', (err) => {
       log(`${name} error: ${err.message}`, 'ERROR');
-      reject(err);
+      rejectStart(err.message);
     });
 
-    // Fallback timeout
-    setTimeout(() => {
-      if (!ready) {
-        ready = true;
-        log(`${name} started (timeout)`);
-        resolve(proc);
+    proc.on('exit', (code, signal) => {
+      if (!settled) {
+        rejectStart(`${name} exited before ready (code=${code ?? 'none'}, signal=${signal ?? 'none'})`);
+      } else {
+        log(`${name} stopped (code=${code ?? 'none'}, signal=${signal ?? 'none'})`, code === 0 ? 'INFO' : 'ERROR');
       }
-    }, 8000);
+    });
+
+    timeout = setTimeout(() => {
+      if (settled) return;
+      rejectStart(`${name} did not become ready within 15 seconds`);
+      if (isWindows) {
+        spawn('taskkill', ['/pid', proc.pid, '/f', '/t'], { shell: true, stdio: 'ignore' });
+      } else {
+        proc.kill('SIGTERM');
+      }
+    }, 15000);
   });
 }
 
 // Graceful shutdown
-function shutdown() {
+function shutdown(exitCode = 0) {
   log('Shutting down servers...', 'WARN');
   processes.forEach(({ name, proc }) => {
     log(`Stopping ${name}...`, 'WARN');
@@ -124,11 +141,11 @@ function shutdown() {
     }
   });
   log('Servers stopped', 'INFO');
-  process.exit(0);
+  process.exit(exitCode);
 }
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+process.on('SIGINT', () => shutdown());
+process.on('SIGTERM', () => shutdown());
 
 const processes = [];
 
@@ -185,11 +202,11 @@ async function main() {
     const backendArgs = isDev ? ['run', 'dev'] : ['run', 'start'];
     processes.push({
       name: 'Backend',
-      proc: await startProcess('Backend', backendDir, npmCmd, backendArgs)
+      proc: await startProcess('Backend', backendDir, npmCmd, backendArgs, { PORT: String(BACKEND_PORT) })
     });
 
     // Start frontend
-    const frontendArgs = ['run', 'dev'];
+    const frontendArgs = ['run', 'dev', '--', '--strictPort'];
     processes.push({
       name: 'Frontend',
       proc: await startProcess('Frontend', frontendDir, npmCmd, frontendArgs)
@@ -212,7 +229,7 @@ async function main() {
 
   } catch (error) {
     log(`Failed to start: ${error.message}`, 'ERROR');
-    shutdown();
+    shutdown(1);
   }
 }
 

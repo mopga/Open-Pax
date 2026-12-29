@@ -14,17 +14,31 @@ export interface PlayerRecord {
   polityId?: string;
 }
 
+/** Имя кампании уникально в списке Games Hub; повторы получают суффикс (2), (3), … */
+export function nextGameName(baseName: string): string {
+  const rows = db.prepare('SELECT name FROM games WHERE name IS NOT NULL').all() as { name: string }[];
+  const usedNames = new Set(rows.map(row => row.name));
+  const base = baseName.trim() || 'Новая игра';
+  let name = base;
+  let suffix = 2;
+  while (usedNames.has(name)) name = `${base} (${suffix++})`;
+  return name;
+}
+
 export const gameRepository = {
-  create: (game: { id: string; worldId: string; currentTurn?: number; maxTurns?: number; status?: string; difficulty?: string; currentDate?: string }) => {
+  create: (game: { id: string; worldId: string; name?: string; currentTurn?: number; maxTurns?: number; status?: string; difficulty?: string; currentDate?: string }) => {
     // current_date = дата старта мира: иначе до первого хода (и после рестарта
     // сервера) действовал DEFAULT '1951-01-01' из схемы
+    const world = db.prepare('SELECT name FROM worlds WHERE id = ?').get(game.worldId) as { name: string } | undefined;
+    const name = nextGameName(game.name ?? world?.name ?? 'Новая игра');
     const stmt = db.prepare(`
-      INSERT INTO games (id, world_id, current_turn, max_turns, status, difficulty, current_date)
-      VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, (SELECT start_date FROM worlds WHERE id = ?), '1951-01-01'))
+      INSERT INTO games (id, world_id, name, current_turn, max_turns, status, difficulty, current_date)
+      VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, (SELECT start_date FROM worlds WHERE id = ?), '1951-01-01'))
     `);
     stmt.run(
       game.id,
       game.worldId,
+      name,
       game.currentTurn || 1,
       game.maxTurns || 100,
       game.status || 'playing',
@@ -71,12 +85,12 @@ export const gameRepository = {
     return player;
   },
 
-  addAction: (action: { id: string; gameId: string; playerId: string; turn: number; text: string }) => {
+  addAction: (action: { id: string; gameId: string; playerId: string; turn: number; text: string; createdAt?: string }) => {
     const stmt = db.prepare(`
-      INSERT INTO actions (id, game_id, player_id, turn, text)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO actions (id, game_id, player_id, turn, text, created_at)
+      VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
     `);
-    stmt.run(action.id, action.gameId, action.playerId, action.turn, action.text);
+    stmt.run(action.id, action.gameId, action.playerId, action.turn, action.text, action.createdAt ?? null);
     return action;
   },
 
@@ -122,7 +136,7 @@ export const gameRepository = {
 
   /** Приказы игры по порядку ходов — история для LLM после рестарта сервера */
   getActions: (gameId: string): { id: string; playerId: string; turn: number; text: string; createdAt: string }[] => {
-    const rows = db.prepare('SELECT * FROM actions WHERE game_id = ? ORDER BY turn, created_at').all(gameId) as any[];
+    const rows = db.prepare('SELECT * FROM actions WHERE game_id = ? ORDER BY turn, rowid').all(gameId) as any[];
     return rows.map(r => ({ id: r.id, playerId: r.player_id, turn: r.turn, text: r.text, createdAt: r.created_at }));
   },
 
@@ -147,14 +161,15 @@ export const gameRepository = {
     db.transaction(() => {
       db.prepare('DELETE FROM actions WHERE game_id = ?').run(gameId);
       db.prepare('DELETE FROM turn_results WHERE game_id = ?').run(gameId);
-      for (const a of actions) gameRepository.addAction({ ...a, gameId });
+      const playerIds = new Set(gameRepository.getPlayers(gameId).map(player => player.id));
+      const onlyPlayerId = playerIds.size === 1 ? playerIds.values().next().value : undefined;
+      for (const a of actions) {
+        const playerId = playerIds.has(a.playerId) ? a.playerId : onlyPlayerId;
+        if (!playerId) throw new Error(`Cannot restore action owner: ${a.playerId}`);
+        gameRepository.addAction({ ...a, gameId, playerId });
+      }
       for (const r of results) gameRepository.addTurnResult({ ...r, gameId });
     })();
   },
 
-  /** Этап 2 (rewind): удалить действия и результаты ходов новее указанного. */
-  deleteAfterTurn: (gameId: string, turn: number) => {
-    db.prepare('DELETE FROM actions WHERE game_id = ? AND turn > ?').run(gameId, turn);
-    db.prepare('DELETE FROM turn_results WHERE game_id = ? AND turn > ?').run(gameId, turn);
-  },
 };

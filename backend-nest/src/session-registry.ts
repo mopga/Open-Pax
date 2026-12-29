@@ -37,33 +37,32 @@ class SessionRegistry {
       throw new Error('Region not found');
     }
 
-    // Create game in database
-    gameRepository.create({
-      id: gameId,
-      worldId,
-      currentTurn: 1,
-      maxTurns: 100,
-      status: 'playing',
-      difficulty,
-    });
-
-    // Add player to database. polityId = owner of the chosen region
-    // (unified polity-id convention: 'USA' for templates, 'player' for custom maps).
     const playerId = shortId();
-    gameRepository.addPlayer({
-      id: playerId,
-      gameId,
-      name: playerName || 'Player',
-      regionId: playerRegionId,
-      color: playerColor,
-      polityId: region.owner,
-    });
-
-    // Create session
     const session = new GameSession(gameId, worldId, this.provider);
+    db.transaction(() => {
+      // Create game in database
+      gameRepository.create({
+        id: gameId,
+        worldId,
+        currentTurn: 1,
+        maxTurns: 100,
+        status: 'playing',
+        difficulty,
+      });
 
-    // Initialize session (sets up agents, loads regions)
-    session.initialize(playerRegionId, playerName, playerColor, difficulty);
+      // Add player to database. polityId = owner of the chosen region
+      // (unified polity-id convention: 'USA' for templates, 'player' for custom maps).
+      gameRepository.addPlayer({
+        id: playerId,
+        gameId,
+        name: playerName || 'Player',
+        regionId: playerRegionId,
+        color: playerColor,
+        polityId: region.owner,
+      });
+
+      session.initialize(playerRegionId, playerName || 'Player', playerColor, difficulty, playerId);
+    })();
 
     // Cache session
     this.sessions.set(gameId, session);
@@ -136,7 +135,7 @@ class SessionRegistry {
    */
   loadSavedGame(saveId: string): GameSession | null {
     // Get save record
-    const stmt = db.prepare('SELECT * FROM saves WHERE id = ?');
+    const stmt = db.prepare("SELECT * FROM saves WHERE id = ? AND name <> '__rewind__'");
     const save = stmt.get(saveId) as any;
 
     if (!save) {
@@ -272,7 +271,7 @@ class SessionRegistry {
         const session = this.sessions.get(id);
         if (!session) return;
         try {
-          await session.syncRegionsToDB();
+          session.flush();
         } catch (e) {
           console.error(`[SessionRegistry] Failed to flush session ${id}:`, e);
           throw e;

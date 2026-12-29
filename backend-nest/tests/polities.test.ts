@@ -218,6 +218,54 @@ describe('Реестр государств в игре', () => {
     expect(polity(session, 'FRA').name).toBe('France');
   });
 
+  it('rewind удаляет из БД государство, созданное в откаченном будущем', async () => {
+    createRegionWorld('rw_future');
+    const session = await play('rw_future', {
+      events: [{
+        headline: 'Новое государство', description: '…', date: '1951-01-10',
+        mapChanges: [{ type: 'create_polity', newOwner: 'Future State', regionName: 'Provence' }],
+      }],
+      narration: '', voided: [], worldChanges: {},
+    });
+    expect(polity(session, 'Future State')).toBeDefined();
+    expect(worldRepository.getPolities('rw_future').some(p => p.id === 'Future State')).toBe(true);
+
+    expect(session.rewind()).not.toBeNull();
+    expect(polity(session, 'Future State')).toBeUndefined();
+    expect(worldRepository.getPolities('rw_future').some(p => p.id === 'Future State')).toBe(false);
+
+    getSessionRegistry().removeSession(session.id);
+    const restored = getSessionRegistry().getSession(session.id);
+    expect(restored.getPolities().some(p => p.id === 'Future State')).toBe(false);
+  });
+
+  it('legacy-сейв без polities не подтягивает государства из будущего', async () => {
+    createRegionWorld('rw_legacy_save');
+    const { gameId, session } = getSessionRegistry().createSession('rw_legacy_save', 'Player', 'rw_legacy_save_FRA-1');
+    const { saveId } = session.save('legacy');
+    const row: { data: string } = db.prepare('SELECT data FROM saves WHERE id = ?').get(saveId);
+    const parsed: unknown = JSON.parse(row.data);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid test snapshot');
+    Reflect.deleteProperty(parsed, 'polities');
+    db.prepare('UPDATE saves SET data = ? WHERE id = ?').run(JSON.stringify(parsed), saveId);
+
+    nextJump = {
+      events: [{
+        headline: 'Будущее государство', date: '1951-01-10',
+        mapChanges: [{ type: 'create_polity', newOwner: 'Future Legacy State', regionName: 'Provence' }],
+      }],
+      narration: '', voided: [], worldChanges: {},
+    };
+    session.queueAction('Приказ');
+    await session.processNextAction(30);
+    expect(worldRepository.getPolities('rw_legacy_save').some(p => p.id === 'Future Legacy State')).toBe(true);
+
+    getSessionRegistry().loadSavedGame(saveId);
+    expect(session.getPolities().some(p => p.id === 'Future Legacy State')).toBe(false);
+    expect(worldRepository.getPolities('rw_legacy_save').some(p => p.id === 'Future Legacy State')).toBe(false);
+    expect(gameId).toBe(session.id);
+  });
+
   it('старый мир без реестра: государства выводятся из регионов', async () => {
     worldRepository.createWithRegions(
       { id: 'legacy_w', name: 'Legacy', description: '', startDate: '1951-01-01', basePrompt: '', historicalAccuracy: 0.8 },

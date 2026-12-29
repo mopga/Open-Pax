@@ -11,7 +11,7 @@ import { loadLLMConfig, type LLMConfig } from '../src/llm/config';
 import { ALL_MECHANICS } from '../src/llm/types';
 
 const ENV_KEYS = [
-  'LLM_PROVIDER', 'LLM_BASE_URL', 'LLM_API_KEY', 'LLM_MODEL',
+  'LLM_PROVIDER', 'LLM_BASE_URL', 'LLM_API_KEY', 'LLM_MODEL', 'LLM_MAX_TOKENS', 'LLM_TIMEOUT_MS',
   'MINIMAX_API_KEY', 'MINIMAX_BASE_URL', 'LLM_CONFIG_PATH',
   'LLM_CONSOLIDATION_START_ROUND', 'LLM_CONSOLIDATION_CHUNK_SIZE', 'LLM_CONSOLIDATION_KEEP_RAW_TAIL',
 ];
@@ -59,6 +59,12 @@ describe('loadLLMConfig: env-fallback (обратная совместимост
     expect(cfg.jump.model).toBe('Custom-Model');
   });
 
+  it('LLM_MAX_TOKENS настраивает лимит всех механик', () => {
+    process.env.LLM_MAX_TOKENS = '24576';
+    const { mechanics: cfg } = loadLLMConfig(NO_FILE);
+    for (const m of ALL_MECHANICS) expect(cfg[m].maxTokens).toBe(24_576);
+  });
+
   it('LLM_* env имеют приоритет над MINIMAX_*', () => {
     process.env.MINIMAX_API_KEY = 'mm-key';
     process.env.LLM_API_KEY = 'llm-key';
@@ -68,6 +74,15 @@ describe('loadLLMConfig: env-fallback (обратная совместимост
     expect(cfg.consolidation.provider).toBe('openai-compatible');
     expect(cfg.consolidation.apiKey).toBe('llm-key');
     expect(cfg.consolidation.baseUrl).toBe('http://localhost:11434/v1');
+    expect(cfg.consolidation.timeoutMs).toBe(600_000);
+  });
+
+  it('LLM_TIMEOUT_MS явно переопределяет локальный дефолт', () => {
+    process.env.LLM_PROVIDER = 'openai-compatible';
+    process.env.LLM_BASE_URL = 'http://127.0.0.1:8085/v1';
+    process.env.LLM_TIMEOUT_MS = '720000';
+    const { mechanics: cfg } = loadLLMConfig(NO_FILE);
+    for (const m of ALL_MECHANICS) expect(cfg[m].timeoutMs).toBe(720_000);
   });
 });
 
@@ -86,9 +101,10 @@ describe('loadLLMConfig: файл llm.config.json', () => {
         apiKey: 'ollama',
         model: 'qwen2.5:14b',
         timeoutMs: 60000,
+        maxTokens: 20000,
       },
       mechanics: {
-        jump: { model: 'big-reasoner', retries: 5, stream: false },
+        jump: { model: 'big-reasoner', retries: 5, stream: false, maxTokens: 32768 },
         advisor: { cache: false },
       },
     });
@@ -99,14 +115,49 @@ describe('loadLLMConfig: файл llm.config.json', () => {
     expect(cfg.converter.baseUrl).toBe('http://localhost:11434/v1');
     expect(cfg.converter.model).toBe('qwen2.5:14b');
     expect(cfg.converter.timeoutMs).toBe(60000);
+    expect(cfg.converter.maxTokens).toBe(20000);
 
     // Точечные переопределения
     expect(cfg.jump.model).toBe('big-reasoner');
     expect(cfg.jump.retries).toBe(5);
     expect(cfg.jump.stream).toBe(false);
+    expect(cfg.jump.maxTokens).toBe(32768);
     expect(cfg.jump.baseUrl).toBe('http://localhost:11434/v1'); // унаследовано
     expect(cfg.advisor.cache).toBe(false);
 
+    fs.rmSync(file);
+  });
+
+  it('не передаёт ключи другого сервера при смене адреса', () => {
+    process.env.MINIMAX_API_KEY = 'legacy';
+    process.env.LLM_BASE_URL = 'http://localhost:11434/v1';
+    expect(loadLLMConfig(NO_FILE).mechanics.jump.apiKey).toBe('');
+    process.env.LLM_API_KEY = 'local';
+    const file = writeTmpConfig({
+      default: { baseUrl: 'https://example.com/v1', apiKey: 'cloud' },
+      mechanics: { jump: { baseUrl: 'http://localhost:8085/v1' } },
+    });
+    try {
+      const { mechanics } = loadLLMConfig(file);
+      expect(mechanics.jump.apiKey).toBe('');
+      expect(mechanics.advisor.apiKey).toBe('cloud');
+    } finally {
+      fs.rmSync(file);
+    }
+  });
+
+  it('локальный OpenAI-compatible endpoint без явного timeout получает 600 секунд', () => {
+    const file = writeTmpConfig({
+      default: {
+        provider: 'openai-compatible',
+        baseUrl: 'http://[::1]:8085/v1',
+        model: 'local-model',
+      },
+      mechanics: { jump: { timeoutMs: 900000 } },
+    });
+    const { mechanics: cfg } = loadLLMConfig(file);
+    expect(cfg.converter.timeoutMs).toBe(600_000);
+    expect(cfg.jump.timeoutMs).toBe(900_000);
     fs.rmSync(file);
   });
 

@@ -12,6 +12,20 @@ export type ProviderKind = 'openai-compatible' | 'anthropic' | 'minimax' | 'olla
  */
 export type BillingMode = 'payg' | 'subscription' | 'local';
 
+export const DEFAULT_TIMEOUT_MS = 120_000;
+export const LOCAL_TIMEOUT_MS = 600_000;
+
+function defaultTimeoutMs(baseUrl: string): number {
+  try {
+    const host = new URL(baseUrl).hostname;
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
+      ? LOCAL_TIMEOUT_MS
+      : DEFAULT_TIMEOUT_MS;
+  } catch {
+    return DEFAULT_TIMEOUT_MS;
+  }
+}
+
 export interface MechanicConfig {
   provider: ProviderKind;
   baseUrl: string;
@@ -19,6 +33,8 @@ export interface MechanicConfig {
   model: string;
   timeoutMs: number;
   retries: number;
+  /** Максимум генерируемых токенов; без настройки провайдер использует 16384. */
+  maxTokens?: number;
   /** Разрешить стриминг токенов (используется для прыжка). */
   stream: boolean;
   /** Разрешить кэширование ответов (по умолчанию только advisor/suggestions/converter). */
@@ -75,6 +91,10 @@ export interface UserLLMSettings {
   pricing?: ModelPrice;
   lightPricing?: ModelPrice;
   contextLength?: number;
+  /** Лимит генерации для выбранного подключения; вызов может переопределить его. */
+  maxTokens?: number;
+  /** Полный HTTP-ответ, включая потоковую генерацию, в миллисекундах. */
+  timeoutMs?: number;
   jsonMode?: boolean;
   /** Мягкий бюджет на одну игру, $ (только предупреждение в UI) */
   budgetPerGameUsd?: number;
@@ -86,6 +106,7 @@ const LIGHT_MECHANICS = new Set<Mechanic>(['converter', 'advisor', 'suggestions'
 /** Накладывает настройки из UI поверх базовой конфигурации (файл/env). */
 export function applyUserSettings(base: LLMFullConfig, settings: UserLLMSettings): LLMFullConfig {
   const mechanics = {} as LLMConfig;
+  const localConnection = settings.billing === 'local' || defaultTimeoutMs(settings.baseUrl) === LOCAL_TIMEOUT_MS;
   for (const m of ALL_MECHANICS) {
     const light = LIGHT_MECHANICS.has(m) && !!settings.lightModel;
     mechanics[m] = {
@@ -97,9 +118,12 @@ export function applyUserSettings(base: LLMFullConfig, settings: UserLLMSettings
       billing: settings.billing,
       pricing: light ? settings.lightPricing : settings.pricing,
       contextLength: settings.contextLength,
+      maxTokens: settings.maxTokens ?? base.mechanics[m].maxTokens,
       jsonMode: settings.jsonMode ?? base.mechanics[m].jsonMode,
-      // Локальные модели на большом промпте медленные
-      timeoutMs: settings.billing === 'local' ? Math.max(base.mechanics[m].timeoutMs, 600_000) : base.mechanics[m].timeoutMs,
+      // Локальные модели на большом промпте медленные; явный выбор пользователя важнее дефолта.
+      timeoutMs: settings.timeoutMs ?? (localConnection
+        ? Math.max(base.mechanics[m].timeoutMs, LOCAL_TIMEOUT_MS)
+        : base.mechanics[m].timeoutMs),
     };
   }
   return { ...base, mechanics, source: 'settings' };
@@ -115,15 +139,18 @@ function resolveApiKey(raw: string | undefined): string {
 }
 
 function defaultConfig(): LLMConfig {
-  const envKey = process.env.LLM_API_KEY || process.env.MINIMAX_API_KEY || '';
-  const envBase = process.env.LLM_BASE_URL || process.env.MINIMAX_BASE_URL || 'https://api.minimax.io/v1';
+  const legacyBase = process.env.MINIMAX_BASE_URL || 'https://api.minimax.io/v1';
+  const envBase = process.env.LLM_BASE_URL || legacyBase;
+  const envKey = process.env.LLM_API_KEY ?? (envBase === legacyBase ? process.env.MINIMAX_API_KEY : '') ?? '';
   const envModel = process.env.LLM_MODEL || 'MiniMax-M3';
   const envProvider = (process.env.LLM_PROVIDER as MechanicConfig['provider']) || 'minimax';
   const cfg = {} as LLMConfig;
   for (const m of ALL_MECHANICS) {
     cfg[m] = {
       provider: envProvider, baseUrl: envBase, apiKey: envKey, model: envModel,
-      timeoutMs: 120_000, retries: 2, stream: true, cache: DEFAULT_CACHE_MECHANICS.has(m),
+      timeoutMs: process.env.LLM_TIMEOUT_MS === undefined ? defaultTimeoutMs(envBase) : Number(process.env.LLM_TIMEOUT_MS),
+      retries: 2, stream: true, cache: DEFAULT_CACHE_MECHANICS.has(m),
+      maxTokens: process.env.LLM_MAX_TOKENS === undefined ? undefined : Number(process.env.LLM_MAX_TOKENS),
     };
   }
   return cfg;
@@ -156,8 +183,15 @@ export function loadLLMConfig(configPath?: string): LLMFullConfig {
     };
     const base: Partial<MechanicConfig> = raw.default ?? {};
     for (const m of ALL_MECHANICS) {
-      const merged = { ...cfg[m], ...base, ...(raw.mechanics?.[m] ?? {}) };
-      merged.apiKey = resolveApiKey(merged.apiKey);
+      const override = raw.mechanics?.[m] ?? {};
+      const merged = { ...cfg[m], ...base, ...override };
+      if (process.env.LLM_TIMEOUT_MS === undefined && base.timeoutMs === undefined && override.timeoutMs === undefined) {
+        merged.timeoutMs = defaultTimeoutMs(merged.baseUrl);
+      }
+      // Ключ привязан к адресу. При смене сервера нужен явный ключ этого сервера.
+      const baseKey = base.apiKey ?? (base.baseUrl === undefined || base.baseUrl === cfg[m].baseUrl ? cfg[m].apiKey : '');
+      const sameEndpoint = merged.baseUrl === (base.baseUrl ?? cfg[m].baseUrl);
+      merged.apiKey = resolveApiKey(override.apiKey ?? (sameEndpoint ? baseKey : ''));
       if (merged.cache === undefined) merged.cache = DEFAULT_CACHE_MECHANICS.has(m);
       if (!merged.baseUrl || !merged.model) {
         throw new Error(`llm.config.json: механика "${m}": нужно указать baseUrl и model`);
@@ -167,5 +201,15 @@ export function loadLLMConfig(configPath?: string): LLMFullConfig {
     Object.assign(consolidation, raw.consolidation ?? {});
   }
 
+  for (const m of ALL_MECHANICS) {
+    const timeoutMs = cfg[m].timeoutMs;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+      throw new Error(`LLM: механика "${m}": timeoutMs должен быть целым числом от 1 до 2147483647`);
+    }
+    const maxTokens = cfg[m].maxTokens;
+    if (maxTokens !== undefined && (!Number.isInteger(maxTokens) || maxTokens < 1)) {
+      throw new Error(`LLM: механика "${m}": maxTokens должен быть положительным целым числом`);
+    }
+  }
   return { mechanics: cfg, consolidation, source };
 }

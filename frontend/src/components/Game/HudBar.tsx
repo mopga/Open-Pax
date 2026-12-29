@@ -12,8 +12,8 @@
  *
  * Панель «Таймлайн» (TimelinePanel, экспортируется из этого же файла):
  *  - «⏭ До следующего крупного события» → onTimeSkip(0);
- *  - пресеты: 1–4 недели и 1–4 месяца;
- *  - кастомный прыжок: 1–9 недель или месяцев;
+ *  - пресеты: 1 неделя, 1 / 3 / 6 месяцев и 1 год с календарными датами;
+ *  - кастомный прыжок: дни, недели, месяцы или годы;
  *  - закрытие: клик по оверлею-ловцу, Esc, крестик или выбор пункта.
  *
  * Компонент самодостаточный: не ходит в API, только вызывает колбэки пропсов.
@@ -89,27 +89,44 @@ export function formatDateRu(dateISO: string): string {
   return `${d.getDate()} ${MONTHS_RU[d.getMonth()]} ${d.getFullYear()}`;
 }
 
-/** Дата через days дней от dateISO, отформатированная по-русски; '' если дата нечитаема */
-function formatDatePlusDays(dateISO: string, days: number): string {
-  const d = parseISODate(dateISO);
-  if (!d) return '';
-  d.setDate(d.getDate() + days);
-  return `${d.getDate()} ${MONTHS_RU[d.getMonth()]} ${d.getFullYear()}`;
+export type TimelineUnit = 'days' | 'weeks' | 'months' | 'years';
+
+/** Календарный сдвиг и фактическое число дней между датами, без ошибок DST и високосных лет. */
+export function timelineTarget(
+  dateISO: string,
+  amount: number,
+  unit: TimelineUnit,
+): { dateISO: string; days: number } | null {
+  const start = parseISODate(dateISO);
+  if (!start || !Number.isInteger(amount) || amount < 1) return null;
+  const target = parseISODate(dateISO)!;
+  if (unit === 'days' || unit === 'weeks') {
+    target.setDate(target.getDate() + amount * (unit === 'weeks' ? 7 : 1));
+  } else {
+    const originalDay = start.getDate();
+    target.setDate(1);
+    target.setMonth(target.getMonth() + amount * (unit === 'years' ? 12 : 1));
+    const daysInMonth = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+    target.setDate(Math.min(originalDay, daysInMonth));
+  }
+  const startUtc = Date.UTC(start.getFullYear(), start.getMonth(), start.getDate());
+  const targetUtc = Date.UTC(target.getFullYear(), target.getMonth(), target.getDate());
+  const year = target.getFullYear();
+  const month = String(target.getMonth() + 1).padStart(2, '0');
+  const day = String(target.getDate()).padStart(2, '0');
+  return { dateISO: `${year}-${month}-${day}`, days: Math.round((targetUtc - startUtc) / 86_400_000) };
 }
 
 // ============================================================================
-// Пресеты тайм-скипа (как в pax_jump2.png)
+// Пресеты тайм-скипа (как в оригинале)
 // ============================================================================
 
-const TIME_PRESETS: { label: string; days: number }[] = [
-  { label: '1 неделя', days: 7 },
-  { label: '2 недели', days: 14 },
-  { label: '3 недели', days: 21 },
-  { label: '4 недели', days: 28 },
-  { label: '1 месяц', days: 30 },
-  { label: '2 месяца', days: 60 },
-  { label: '3 месяца', days: 90 },
-  { label: '4 месяца', days: 120 },
+const TIME_PRESETS: { label: string; amount: number; unit: TimelineUnit }[] = [
+  { label: '1 неделя', amount: 1, unit: 'weeks' },
+  { label: '1 месяц', amount: 1, unit: 'months' },
+  { label: '3 месяца', amount: 3, unit: 'months' },
+  { label: '6 месяцев', amount: 6, unit: 'months' },
+  { label: '1 год', amount: 1, unit: 'years' },
 ];
 
 // ============================================================================
@@ -123,13 +140,16 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onClose,
 }) => {
   const [customAmount, setCustomAmount] = useState('1');
-  const [customUnit, setCustomUnit] = useState<'weeks' | 'months'>('weeks');
+  const [customUnit, setCustomUnit] = useState<TimelineUnit>('weeks');
 
-  const parsedCustom = parseInt(customAmount, 10);
-  const customValid = Number.isFinite(parsedCustom) && parsedCustom >= 1 && parsedCustom <= 9;
+  const parsedCustom = Number(customAmount);
+  const customTarget = Number.isInteger(parsedCustom) && parsedCustom >= 1 && parsedCustom <= 100
+    ? timelineTarget(dateISO, parsedCustom, customUnit)
+    : null;
+  const customValid = !!customTarget && customTarget.days <= 36_500;
 
   const submitCustom = () => {
-    if (customValid && !loading) onTimeSkip(parsedCustom * (customUnit === 'weeks' ? 7 : 30));
+    if (customTarget && customValid && !loading) onTimeSkip(customTarget.days);
   };
 
   return (
@@ -168,17 +188,17 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       {/* Пресеты: целевая дата крупно, подпись периода мелко (как в оригинале) */}
       <div className="hud-timeline-presets">
         {TIME_PRESETS.map((preset) => {
-          const targetDate = formatDatePlusDays(dateISO, preset.days);
+          const target = timelineTarget(dateISO, preset.amount, preset.unit);
           return (
             <button
               type="button"
-              key={preset.days}
+              key={preset.label}
               className="hud-timeline-preset"
-              onClick={() => onTimeSkip(preset.days)}
-              disabled={loading}
+              onClick={() => target && onTimeSkip(target.days)}
+              disabled={loading || !target}
             >
               <span className="hud-timeline-preset-date">
-                {targetDate || `+${preset.days} дн.`}
+                {target ? formatDateRu(target.dateISO) : 'Недоступно'}
               </span>
               <span className="hud-timeline-preset-label">{preset.label}</span>
             </button>
@@ -188,13 +208,13 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
       <div className="hud-timeline-divider" />
 
-      {/* Кастомный прыжок: 1–9 недель или месяцев */}
+      {/* Произвольный календарный срок; длинные периоды разрешены, но помечены риском. */}
       <div className="hud-timeline-custom">
         <input
           className="hud-timeline-input"
           type="number"
           min={1}
-          max={9}
+          max={100}
           step={1}
           value={customAmount}
           disabled={loading}
@@ -202,17 +222,19 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           onKeyDown={(e) => {
             if (e.key === 'Enter') submitCustom();
           }}
-          aria-label="Количество недель или месяцев для прыжка"
+          aria-label="Количество единиц времени для прыжка"
         />
         <select
           className="hud-timeline-custom-label"
           value={customUnit}
           disabled={loading}
-          onChange={(e) => setCustomUnit(e.target.value as 'weeks' | 'months')}
+          onChange={(e) => setCustomUnit(e.target.value as TimelineUnit)}
           aria-label="Единица периода"
         >
+          <option value="days">дней</option>
           <option value="weeks">недель</option>
           <option value="months">месяцев</option>
+          <option value="years">лет</option>
         </select>
         <button
           type="button"
@@ -225,6 +247,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           ✓
         </button>
       </div>
+      {customTarget && customTarget.days > 366 && (
+        <div className="hud-timeline-warning">
+          Срок больше года может перегрузить модель и снизить связность событий.
+        </div>
+      )}
     </div>
   );
 };

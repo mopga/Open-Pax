@@ -32,6 +32,7 @@ export const PROMPT_MECHANIC_KEYS: Record<string, string[]> = {
   converter: ['converter'],
   suggestions: ['suggestions'],
   advisor: ['advisor'],
+  chat: ['chat'],
 };
 
 /** Механики, для которых есть переопределения (для доков/валидации). */

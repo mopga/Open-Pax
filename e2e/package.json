@@ -4,7 +4,9 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "pretest": "npm --prefix .. run build:backend",
+    "test": "node stability.mjs",
+    "test:ui": "node run.mjs"
   },
   "keywords": [],
   "author": "",

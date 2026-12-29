@@ -10,6 +10,9 @@ import { politiesFromRegions } from '../utils/name-resolver';
 import { getSessionRegistry } from '../session-registry';
 import { addSSEClient, removeSSEClient, broadcastToGame } from '../sse';
 import { LLMError } from '../llm';
+import { SimulationResponseError } from '../prompts/simulation';
+import { OVERRIDABLE_MECHANICS } from '../prompts/override';
+import { SessionBusyError } from '../game-session';
 
 export const gamesRouter = Router();
 
@@ -19,8 +22,12 @@ export const gamesRouter = Router();
  * "not found" → 404, всё остальное → 500.
  */
 function respondRouteError(res: any, e: any, fallback: string): void {
-  if (e instanceof LLMError) {
+  if (e instanceof SessionBusyError) {
+    res.status(409).json({ error: e.message });
+  } else if (e instanceof LLMError) {
     res.status(502).json({ error: `LLM (${e.provider}): ${e.message}` });
+  } else if (e instanceof SimulationResponseError) {
+    res.status(502).json({ error: e.message });
   } else if (typeof e?.message === 'string' && e.message.includes('not found')) {
     res.status(404).json({ error: e.message });
   } else {
@@ -81,6 +88,9 @@ gamesRouter.get('/:id', (req, res) => {
     return;
   }
 
+  const session = getSessionRegistry().getSession(game.id);
+  const instructions = session?.getWorldInstructions();
+
   res.json({
     id: game.id,
     currentTurn: game.current_turn,
@@ -90,6 +100,12 @@ gamesRouter.get('/:id', (req, res) => {
     world: {
       id: game.world.id,
       name: game.world.name,
+      description: game.world.description,
+      startDate: game.world.start_date,
+      basePrompt: instructions?.basePrompt ?? game.world.base_prompt,
+      historicalAccuracy: game.world.historical_accuracy,
+      simulationRules: instructions?.simulationRules ?? game.world.simulation_rules ?? '',
+      prompts: instructions?.prompts ?? {},
       regions: game.world.regions.map((r: any) => ({
         id: r.id,
         name: r.name,
@@ -116,7 +132,6 @@ gamesRouter.get('/:id', (req, res) => {
     })),
     // История ходов — для ленты после загрузки сейва или перезагрузки страницы
     history: (() => {
-      const session = getSessionRegistry().getSession(game.id);
       if (!session) return [];
       const actions = session.getActions();
       return session.getResults().map(r => {
@@ -199,33 +214,18 @@ gamesRouter.post('/:id/advisor/stream', async (req, res) => {
   try {
     const session = getSessionRegistry().getSessionOrThrow(gameId);
 
-    let gotTextChunks = false;
-    const onToken = (chunk: unknown) => {
-      // Строковый токен — пишем сразу. Число (charsSoFar — конвенция
-      // LLMRouter.stream) несёт только прогресс без текста: полный текст
-      // тогда дописываем в конце одним куском.
-      if (typeof chunk === 'string' && chunk.length > 0) {
-        gotTextChunks = true;
-        res.write(chunk);
-      }
-    };
-
-    // GameSession.getAdvisorStream (Этап 3); защитный fallback на
-    // нестриминговый ответ — для старых сессий в памяти после хот-релоада.
-    const streamFn = (session as any).getAdvisorStream;
-    const reply: string = typeof streamFn === 'function'
-      ? await streamFn.call(session, message, history, onToken)
-      : await session.getAdvisor(message, history);
-
-    if (!gotTextChunks && reply) {
-      res.write(reply);
-    }
-    res.end();
+    let streamed = false;
+    const reply = await session.getAdvisorStream(message, history, (_chars, delta) => {
+      if (!delta || res.destroyed) return;
+      streamed = true;
+      res.write(delta);
+    });
+    if (!res.destroyed) res.end(streamed ? undefined : reply);
   } catch (e: any) {
     console.error('[Advisor STREAM] Error:', e);
     if (res.headersSent) {
-      // Поток уже начат — статус не поменять, просто обрываем ответ
-      res.end();
+      // Поток уже начат — статус не поменять, не выдаём частичный текст за полный ответ
+      res.destroy();
     } else {
       respondRouteError(res, e, 'Failed to stream advisor reply');
     }
@@ -251,7 +251,11 @@ gamesRouter.get('/:id/suggestions', async (req, res) => {
 
 gamesRouter.post('/:id/save', (req, res) => {
   const gameId = req.params.id;
-  const { name } = req.body;
+  const name = req.body?.name;
+  if (name !== undefined && (typeof name !== 'string' || name.trim() === '__rewind__')) {
+    res.status(400).json({ error: 'Недопустимое имя сохранения' });
+    return;
+  }
 
   try {
     const session = getSessionRegistry().getSessionOrThrow(gameId);
@@ -261,7 +265,48 @@ gamesRouter.post('/:id/save', (req, res) => {
     res.json({ save_id: saveId, currentTurn, currentDate });
   } catch (e) {
     console.error('[SAVE] Error:', e);
-    res.status(404).json({ error: 'Game not found' });
+    respondRouteError(res, e, 'Не удалось сохранить игру');
+  }
+});
+
+gamesRouter.put('/:id/instructions', (req, res) => {
+  const { basePrompt, simulationRules, prompts } = req.body ?? {};
+  if (typeof basePrompt !== 'string' || basePrompt.length > 50_000
+    || typeof simulationRules !== 'string' || simulationRules.length > 50_000) {
+    res.status(400).json({ error: 'basePrompt и simulationRules должны быть строками до 50000 символов' });
+    return;
+  }
+  if (!prompts || typeof prompts !== 'object' || Array.isArray(prompts)) {
+    res.status(400).json({ error: 'prompts должен быть объектом с шаблонами механик' });
+    return;
+  }
+  const normalized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(prompts)) {
+    if (!OVERRIDABLE_MECHANICS.includes(key) || typeof value !== 'string' || value.length > 50_000) {
+      res.status(400).json({ error: `Неподдерживаемый или слишком длинный шаблон: ${key}` });
+      return;
+    }
+    normalized[key] = value;
+  }
+  try {
+    const session = getSessionRegistry().getSessionOrThrow(req.params.id);
+    res.json(session.updateWorldInstructions({ basePrompt, simulationRules, prompts: normalized }));
+  } catch (e) {
+    respondRouteError(res, e, 'Не удалось сохранить инструкции игры');
+  }
+});
+
+gamesRouter.post('/:id/enhance-action', async (req, res) => {
+  const text = req.body?.text;
+  if (typeof text !== 'string' || !text.trim() || text.length > 2000) {
+    res.status(400).json({ error: 'text должен содержать от 1 до 2000 символов' });
+    return;
+  }
+  try {
+    const session = getSessionRegistry().getSessionOrThrow(req.params.id);
+    res.json({ text: await session.enhanceAction(text.trim()) });
+  } catch (e) {
+    respondRouteError(res, e, 'Не удалось улучшить действие');
   }
 });
 
@@ -269,8 +314,8 @@ gamesRouter.post('/:id/time-skip', async (req, res) => {
   const gameId = req.params.id;
   const { jump_days = 30, actions } = req.body;
 
-  if (!Number.isInteger(jump_days) || jump_days < 0 || jump_days > 270) {
-    res.status(400).json({ error: 'jump_days должен быть 0 (до следующего события) или целым числом от 1 до 270' });
+  if (!Number.isInteger(jump_days) || jump_days < 0 || jump_days > 36_500) {
+    res.status(400).json({ error: 'jump_days должен быть 0 (до следующего события) или целым числом от 1 до 36500' });
     return;
   }
 

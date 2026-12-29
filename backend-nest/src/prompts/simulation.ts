@@ -194,24 +194,98 @@ ${autoJumpInstruction}
 VERY IMPORTANT: Отвечай ТОЛЬКО валидным JSON, без markdown форматирования, без пояснений.`;
 }
 
+export class SimulationResponseError extends Error {
+  constructor(reason: string) {
+    super(`Не удалось разобрать ответ модели: ${reason}. Ход не выполнен, повторите запрос.`);
+    this.name = 'SimulationResponseError';
+  }
+}
+
+const MAP_CHANGE_TYPES: Record<string, true> = {
+  transfer: true, create: true, update: true, delete: true,
+  spawn_battalion: true, move_battalion: true,
+  create_polity: true, update_polity: true, dissolve_polity: true,
+};
+
+function isCalendarDate(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1) return false;
+  const daysInMonth = [31, year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28,
+    31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return day <= daysInMonth[month - 1];
+}
+
+function parseMapChanges(value: unknown, eventIndex: number) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error(`events[${eventIndex}].mapChanges должен быть массивом`);
+  const stringFields = ['regionName', 'polityName', 'regionId', 'newOwner', 'newColor', 'newName', 'targetRegionName'];
+  return value.map((change, changeIndex) => {
+    if (!change || typeof change !== 'object' || Array.isArray(change)) {
+      throw new Error(`events[${eventIndex}].mapChanges[${changeIndex}] должен быть объектом`);
+    }
+    if (typeof change.type !== 'string' || !Object.prototype.hasOwnProperty.call(MAP_CHANGE_TYPES, change.type)) {
+      throw new Error(`events[${eventIndex}].mapChanges[${changeIndex}].type не поддерживается`);
+    }
+    for (const field of stringFields) {
+      if (change[field] !== undefined && typeof change[field] !== 'string') {
+        throw new Error(`events[${eventIndex}].mapChanges[${changeIndex}].${field} должен быть строкой`);
+      }
+    }
+    if (change.regionNames !== undefined && (!Array.isArray(change.regionNames)
+      || change.regionNames.some((name: unknown) => typeof name !== 'string'))) {
+      throw new Error(`events[${eventIndex}].mapChanges[${changeIndex}].regionNames должен быть массивом строк`);
+    }
+    if (change.feature !== undefined && (!change.feature || typeof change.feature !== 'object'
+      || Array.isArray(change.feature) || (change.feature.name !== undefined && typeof change.feature.name !== 'string'))) {
+      throw new Error(`events[${eventIndex}].mapChanges[${changeIndex}].feature содержит неверные данные`);
+    }
+    return change;
+  });
+}
+
 export function parseSimulationResponse(text: string): SimulationResult {
   const emptyWorldChanges = { regionOwners: {}, regionColors: {}, newFeatures: [], deletedFeatures: [] };
   try {
-    const parsed = parseJsonLoose<any>(text);
+    const parsed = parseJsonLoose<any>(text, { repairTruncated: false });
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.events)) {
+      throw new Error('В ответе отсутствует обязательный массив events');
+    }
 
-    // Строгая нормализация событий: мусорные элементы выбрасываем, а не падаем
     const events: SimulationEvent[] = [];
-    for (const raw of Array.isArray(parsed.events) ? parsed.events : []) {
-      if (!raw || typeof raw.headline !== 'string' || raw.headline.trim() === '') continue;
+    for (const [index, raw] of parsed.events.entries()) {
+      if (!raw || typeof raw.headline !== 'string' || raw.headline.trim() === '') {
+        throw new Error(`Событие events[${index}] не содержит headline`);
+      }
+      if (!isCalendarDate(raw.date)) {
+        throw new Error(`Событие events[${index}] содержит неверную date; ожидается существующая дата YYYY-MM-DD`);
+      }
       events.push({
-        headline: String(raw.headline),
+        headline: raw.headline,
         description: typeof raw.description === 'string' ? raw.description : '',
-        date: typeof raw.date === 'string' ? raw.date : '',
+        date: raw.date,
         kind: raw.kind === 'reaction' || raw.kind === 'independent' ? raw.kind : 'world',
-        mapChanges: (Array.isArray(raw.mapChanges) ? raw.mapChanges : []).filter(
-          (mc: any) => mc && typeof mc === 'object' && typeof mc.type === 'string'
-        ),
+        mapChanges: parseMapChanges(raw.mapChanges, index),
       });
+    }
+
+    if (parsed.worldChanges !== undefined) {
+      const changes = parsed.worldChanges;
+      if (!changes || typeof changes !== 'object' || Array.isArray(changes)) {
+        throw new Error('worldChanges должен быть объектом');
+      }
+      for (const key of ['regionOwners', 'regionColors']) {
+        const values = changes[key];
+        if (values === undefined) continue;
+        if (!values || typeof values !== 'object' || Array.isArray(values)
+          || Object.values(values).some(value => typeof value !== 'string' || !value.trim())) {
+          throw new Error(`worldChanges.${key} должен быть словарём непустых строк`);
+        }
+      }
     }
 
     const voided: VoidedAction[] = [];
@@ -220,22 +294,20 @@ export function parseSimulationResponse(text: string): SimulationResult {
       voided.push({ action: raw.action, reason: typeof raw.reason === 'string' ? raw.reason : '' });
     }
 
+    if (parsed.targetDate !== undefined && !isCalendarDate(parsed.targetDate)) {
+      throw new Error('targetDate должен быть существующей датой YYYY-MM-DD');
+    }
+
     return {
       events,
       narration: typeof parsed.narration === 'string' ? parsed.narration : 'Мир изменился...',
       worldChanges: { ...emptyWorldChanges, ...(parsed.worldChanges ?? {}) },
       voided,
-      targetDate: typeof parsed.targetDate === 'string' ? parsed.targetDate : undefined,
+      targetDate: parsed.targetDate,
     };
   } catch (e) {
     console.error('[PARSER] Failed to parse simulation response:', e);
-
-    // Fallback: вернуть текст как нарратив
-    return {
-      events: [],
-      narration: text.substring(0, 500),
-      worldChanges: emptyWorldChanges,
-      voided: [],
-    };
+    const reason = e instanceof Error ? e.message : String(e);
+    throw new SimulationResponseError(reason);
   }
 }

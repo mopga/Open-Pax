@@ -6,8 +6,8 @@
  * OpenRouter, Together, DeepSeek, GLM, Kimi и др.
  */
 
-import { postJson } from './http';
-import { LLMError, type LLMGenerateOptions, type LLMProvider, type LLMResponse, type LLMUsage } from './types';
+import { parseStreamChunk, postJson, responseLines } from './http';
+import { DEFAULT_MAX_TOKENS, LLMError, type LLMGenerateOptions, type LLMProvider, type LLMResponse, type LLMUsage } from './types';
 
 export interface OpenAICompatibleOptions {
   /** Базовый URL, напр. http://localhost:11434/v1 или https://openrouter.ai/api/v1 */
@@ -50,6 +50,14 @@ export function parseOpenAIUsage(raw: any): LLMUsage | undefined {
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_RETRIES = 2;
 
+function assertCompleted(provider: string, reason: unknown): void {
+  if (reason === undefined || reason === null || reason === 'stop') return;
+  const suffix = reason === 'length'
+    ? '; ответ обрезан по лимиту токенов, увеличьте maxTokens'
+    : '';
+  throw new LLMError(`${provider}: генерация прервана (finish_reason: ${String(reason)})${suffix}`, { provider });
+}
+
 export class OpenAICompatibleProvider implements LLMProvider {
   readonly name: string;
   readonly model: string;
@@ -90,7 +98,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
   }
 
   private buildBody(system: string, user: string, options: LLMGenerateOptions, stream: boolean, withStreamUsage = false) {
-    const maxTokens = options.maxTokens ?? 4096;
+    const maxTokens = options.maxTokens ?? DEFAULT_MAX_TOKENS;
     return {
       model: this.model,
       messages: [
@@ -118,11 +126,14 @@ export class OpenAICompatibleProvider implements LLMProvider {
     let data: any;
     try {
       data = await res.json();
-    } catch {
+    } catch (error) {
+      if (error instanceof LLMError) throw error;
       throw new LLMError(`${this.name}: невалидный JSON в ответе`, { provider: this.name, retriable: true });
     }
 
-    const content = data?.choices?.[0]?.message?.content;
+    const choice = data?.choices?.[0];
+    assertCompleted(this.name, choice?.finish_reason);
+    const content = choice?.message?.content;
     if (typeof content !== 'string' || content.length === 0) {
       // Диагностика пустых ответов (reasoning-модели, фильтры, обрезка по токенам)
       try {
@@ -149,7 +160,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
   async stream(
     system: string,
     user: string,
-    onToken: (charsSoFar: number) => void,
+    onToken: (charsSoFar: number, delta?: string) => void,
     options: LLMGenerateOptions = {}
   ): Promise<LLMResponse> {
     const post = (withUsage: boolean) => postJson(
@@ -169,46 +180,31 @@ export class OpenAICompatibleProvider implements LLMProvider {
       res = await post(false);
     }
 
-    if (!res.body) {
-      throw new LLMError(`${this.name}: стриминг не поддерживается ответом`, { provider: this.name, retriable: true });
-    }
-
-    // Разбор OpenAI SSE: строки "data: {json}" с delta.content
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
     let content = '';
     let usage: LLMUsage | undefined;
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith('data:')) continue;
-          const payload = trimmed.slice(5).trim();
-          if (payload === '[DONE]') continue;
-          try {
-            const chunk = JSON.parse(payload);
-            usage = parseOpenAIUsage(chunk?.usage) ?? usage;
-            const delta = chunk?.choices?.[0]?.delta?.content;
-            if (typeof delta === 'string' && delta.length > 0) {
-              content += delta;
-              onToken(content.length);
-            }
-          } catch { /* неполный JSON-чанк — пропускаем */ }
-        }
+    let completed = false;
+    for await (const line of responseLines(res, this.name)) {
+      if (!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+      if (payload === '[DONE]') {
+        completed = true;
+        break;
       }
-    } finally {
-      reader.releaseLock();
+      const chunk = parseStreamChunk(payload, this.name);
+      usage = parseOpenAIUsage(chunk.usage) ?? usage;
+      const choice = chunk.choices?.[0];
+      assertCompleted(this.name, choice?.finish_reason);
+      if (choice?.finish_reason === 'stop') completed = true;
+      const delta = choice?.delta?.content;
+      if (typeof delta === 'string' && delta.length > 0) {
+        content += delta;
+        onToken(content.length, delta);
+      }
     }
 
+    if (!completed) {
+      throw new LLMError(`${this.name}: поток прерван до завершения генерации`, { provider: this.name, retriable: true });
+    }
     if (content.length === 0) {
       throw new LLMError(`${this.name}: пустой стрим от модели`, { provider: this.name, retriable: true });
     }

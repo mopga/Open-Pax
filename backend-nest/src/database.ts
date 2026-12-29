@@ -123,6 +123,8 @@ export function initDatabase() {
     CREATE TABLE IF NOT EXISTS games (
       id TEXT PRIMARY KEY,
       world_id TEXT NOT NULL,
+      name TEXT NOT NULL DEFAULT '',
+      hidden INTEGER NOT NULL DEFAULT 0,
       current_turn INTEGER DEFAULT 1,
       current_date TEXT DEFAULT '1951-01-01',
       max_turns INTEGER DEFAULT 100,
@@ -141,6 +143,41 @@ export function initDatabase() {
     if (!e.message.includes('duplicate column name') && !e.message.includes('no such column')) {
       console.log('[Migration] current_date column check:', e.message);
     }
+  }
+
+  // Games Hub: отображаемое имя и скрытие кампании. Значения по умолчанию
+  // позволяют открыть старую БД без пересоздания таблицы games.
+  try {
+    db.exec("ALTER TABLE games ADD COLUMN name TEXT NOT NULL DEFAULT ''");
+    console.log('[Migration] Added name to games');
+  } catch (e) {
+    if (!(e instanceof Error) || !e.message.includes('duplicate column name')) throw e;
+  }
+  try {
+    db.exec('ALTER TABLE games ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0');
+    console.log('[Migration] Added hidden to games');
+  } catch (e) {
+    if (!(e instanceof Error) || !e.message.includes('duplicate column name')) throw e;
+  }
+
+  // Старые кампании получают имя мира; повторы нумеруются в порядке создания.
+  const gamesForNaming = db.prepare(`
+    SELECT g.id, g.name, w.name AS world_name
+    FROM games g LEFT JOIN worlds w ON w.id = g.world_id
+    ORDER BY g.created_at, g.rowid
+  `).all() as { id: string; name: string | null; world_name: string | null }[];
+  const usedGameNames = new Set(
+    gamesForNaming.map(game => game.name?.trim()).filter((name): name is string => !!name),
+  );
+  const setGameName = db.prepare('UPDATE games SET name = ? WHERE id = ?');
+  for (const game of gamesForNaming) {
+    if (game.name?.trim()) continue;
+    const base = game.world_name?.trim() || 'Новая игра';
+    let name = base;
+    let suffix = 2;
+    while (usedGameNames.has(name)) name = `${base} (${suffix++})`;
+    usedGameNames.add(name);
+    setGameName.run(name, game.id);
   }
 
   // Migration (Этап 2): сложность игры (story/easy/normal/hard/very_hard)
@@ -295,6 +332,34 @@ export function initDatabase() {
     )
   `);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_llm_calls_game ON llm_calls(game_id)`);
+
+  // Дипломатические переписки. Отдельные имена таблиц не конфликтуют с
+  // возможными legacy-таблицами chats/chat_messages в старых БД.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS diplomatic_chats (
+      id TEXT PRIMARY KEY,
+      game_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      participant_ids TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (game_id) REFERENCES games(id) ON DELETE CASCADE
+    )
+  `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS diplomatic_messages (
+      id TEXT PRIMARY KEY,
+      chat_id TEXT NOT NULL,
+      sender_id TEXT NOT NULL,
+      sender_name TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('player', 'polity')),
+      content TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (chat_id) REFERENCES diplomatic_chats(id) ON DELETE CASCADE
+    )
+  `);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_diplomatic_chats_game ON diplomatic_chats(game_id, updated_at)`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_diplomatic_messages_chat ON diplomatic_messages(chat_id)`);
 
   console.log('✅ Database initialized');
 }

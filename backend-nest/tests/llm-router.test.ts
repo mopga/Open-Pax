@@ -4,8 +4,11 @@
  *   stream-фолбэк, неизвестный провайдер, retry/timeout/HTTP-ошибки.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { deferred } from './deferred';
 import { LLMRouter } from '../src/llm/router';
 import { OpenAICompatibleProvider } from '../src/llm/openai-compatible';
+import { OllamaProvider } from '../src/llm/ollama';
+import { AnthropicProvider } from '../src/llm/anthropic';
 import { LLMError, ALL_MECHANICS, type LLMProvider, type Mechanic } from '../src/llm';
 import type { LLMConfig, LLMFullConfig } from '../src/llm/config';
 
@@ -74,7 +77,41 @@ describe('LLMRouter: per-механика резолвинг', () => {
   });
 });
 
+describe('LLMRouter: maxTokens', () => {
+  it('передаёт лимит механики в generate и stream, явный вызов имеет приоритет', async () => {
+    const observed: (number | undefined)[] = [];
+    const provider: LLMProvider = {
+      name: 'stub', model: 'm',
+      async generate(_system, _user, options) {
+        observed.push(options?.maxTokens);
+        return { content: 'ok' };
+      },
+      async stream(_system, _user, onToken, options) {
+        observed.push(options?.maxTokens);
+        onToken(2);
+        return { content: 'ok' };
+      },
+    };
+    const cfg = makeConfig();
+    cfg.mechanics.jump.maxTokens = 24_576;
+    const router = new LLMRouter(cfg, () => provider);
+    await router.generate('jump', 's', 'u');
+    await router.stream('jump', 's', 'u', () => {});
+    await router.generate('jump', 's', 'u', { maxTokens: 8192 });
+    expect(observed).toEqual([24_576, 24_576, 8192]);
+  });
+});
+
 describe('LLMRouter: кэш', () => {
+  it('различает лимиты и формат в кэше одной механики', async () => {
+    const calls: string[] = [];
+    const router = new LLMRouter(makeConfig(), () => stubProvider(calls));
+    await router.generate('advisor', 's', 'u', { maxTokens: 256 });
+    await router.generate('advisor', 's', 'u', { maxTokens: 512 });
+    await router.generate('advisor', 's', 'u', { maxTokens: 512, jsonMode: true });
+    expect(calls).toHaveLength(3);
+  });
+
   it('converter кэшируется, jump — нет', async () => {
     const calls: string[] = [];
     const router = new LLMRouter(makeConfig(), () => stubProvider(calls));
@@ -211,5 +248,111 @@ describe('OpenAICompatibleProvider: retry/timeout/HTTP-ошибки', () => {
       baseUrl: 'http://test.local/v1', model: 'm', timeoutMs: 1000, retries: 0,
     });
     await expect(p.generate('s', 'u')).rejects.toThrow(/пустой ответ/);
+  });
+
+  it('отклоняет непустой ответ, обрезанный по лимиту токенов', async () => {
+    mockFetchSequence([async () => jsonResponse(200, {
+      choices: [{ message: { content: '{"events":[' }, finish_reason: 'length' }],
+    })]);
+    const p = new OpenAICompatibleProvider({
+      baseUrl: 'http://test.local/v1', model: 'm', timeoutMs: 1000, retries: 0,
+    });
+    await expect(p.generate('s', 'u')).rejects.toThrow(/length|обрезан/i);
+  });
+
+  it('отклоняет обрезанный стрим после доставки части текста', async () => {
+    const body = 'data: {"choices":[{"delta":{"content":"часть"},"finish_reason":null}]}\n\n'
+      + 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n';
+    mockFetchSequence([async () => new Response(body, { status: 200 })]);
+    const p = new OpenAICompatibleProvider({
+      baseUrl: 'http://test.local/v1', model: 'm', timeoutMs: 1000, retries: 0,
+    });
+    await expect(p.stream('s', 'u', () => {})).rejects.toThrow(/length|обрезан/i);
+  });
+
+  it.each(['', 'data: {broken}\n\ndata: [DONE]', 'data: {"error":{"message":"failed"}}\n\ndata: [DONE]'])(
+    'отклоняет поток с потерянными или повреждёнными данными %s', async tail => {
+      const body = 'data: {"choices":[{"delta":{"content":"готово"}}]}\n\n' + tail;
+      mockFetchSequence([async () => new Response(body)]);
+      const p = new OpenAICompatibleProvider({ baseUrl: 'http://test.local/v1', model: 'm', retries: 0 });
+      await expect(p.stream('s', 'u', () => {})).rejects.toBeInstanceOf(LLMError);
+    },
+  );
+
+  it('таймаут действует до конца чтения тела ответа', async () => {
+    vi.useFakeTimers();
+    const releaseBody = deferred();
+    try {
+      const encoder = new TextEncoder();
+      const payload = encoder.encode(JSON.stringify(okBody));
+      let sent = false;
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(payload.slice(0, 5));
+            return;
+          }
+          await releaseBody.promise;
+          controller.enqueue(payload.slice(5));
+          controller.close();
+        },
+      });
+      vi.stubGlobal('fetch', async () => new Response(body, { status: 200 }));
+      const p = new OpenAICompatibleProvider({
+        baseUrl: 'http://test.local/v1', model: 'm', timeoutMs: 30, retries: 0,
+      });
+      const pending = p.generate('s', 'u');
+      const rejection = expect(pending).rejects.toThrow(/таймаут запроса/);
+      await vi.advanceTimersByTimeAsync(30);
+      releaseBody.resolve();
+      await rejection;
+    } finally {
+      releaseBody.resolve();
+      vi.useRealTimers();
+    }
+  });
+
+  it('передаёт настраиваемый maxTokens, а по умолчанию оставляет 16384', async () => {
+    const calls = mockFetchSequence([async () => jsonResponse(200, okBody)]);
+    const p = new OpenAICompatibleProvider({
+      baseUrl: 'http://localhost:1234/v1', model: 'local-model', timeoutMs: 1000, retries: 0,
+    });
+    await p.generate('s', 'u', { maxTokens: 12288 });
+    await p.generate('s', 'u');
+    expect(JSON.parse(calls[0].init.body).max_tokens).toBe(12288);
+    expect(JSON.parse(calls[1].init.body).max_tokens).toBe(16384);
+    expect(calls[0].init.headers.Authorization).toBeUndefined();
+  });
+});
+
+describe('Завершение генерации у других провайдеров', () => {
+  it('Ollama отклоняет done_reason=length даже с непустым текстом', async () => {
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({
+      message: { content: '{"events":[' }, done: true, done_reason: 'length',
+    }), { status: 200 }));
+    const p = new OllamaProvider({ baseUrl: 'http://localhost:11434', model: 'm', timeoutMs: 1000, retries: 0 });
+    await expect(p.generate('s', 'u')).rejects.toThrow(/length|обрезан/i);
+  });
+
+  it('Anthropic отклоняет stop_reason=max_tokens', async () => {
+    const p = new AnthropicProvider({ baseUrl: 'http://test.local', apiKey: 'k', model: 'm' });
+    const client = {
+      messages: {
+        stream: () => ({
+          on() { return this; },
+          async finalMessage() {
+            return {
+              stop_reason: 'max_tokens',
+              content: [{ type: 'text', text: '{"events":[' }],
+              usage: { input_tokens: 1, output_tokens: 2 },
+            };
+          },
+        }),
+      },
+    };
+    // Приватный SDK-клиент заменяется только на границе сетевого теста.
+    Object.defineProperty(p, 'client', { value: client });
+    await expect(p.generate('s', 'u')).rejects.toThrow(/max_tokens|обрезан/i);
   });
 });

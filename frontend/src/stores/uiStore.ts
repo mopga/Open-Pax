@@ -18,7 +18,6 @@ interface UIState {
 
   // Prompt editor
   showPromptEditor: boolean;
-  editingPrompt: string;
 
   // Actions panel
   showActions: boolean;
@@ -34,7 +33,6 @@ interface UIState {
   setLoading: (loading: boolean) => void;
   setShowJumpMenu: (show: boolean) => void;
   setShowPromptEditor: (show: boolean) => void;
-  setEditingPrompt: (prompt: string) => void;
   setShowActions: (show: boolean) => void;
   setActionsMaximized: (maximized: boolean) => void;
   setActionsSize: (size: { width: number; height: number }) => void;
@@ -50,7 +48,6 @@ const initialState = {
   loading: false,
   showJumpMenu: false,
   showPromptEditor: false,
-  editingPrompt: '',
   showActions: false,
   actionsMaximized: false,
   actionsSize: { width: 400, height: 500 },
@@ -65,7 +62,6 @@ export const useUIStore = create<UIState>((set) => ({
   setLoading: (loading) => set({ loading }),
   setShowJumpMenu: (show) => set({ showJumpMenu: show }),
   setShowPromptEditor: (show) => set({ showPromptEditor: show }),
-  setEditingPrompt: (prompt) => set({ editingPrompt: prompt }),
   setShowActions: (show) => set({ showActions: show }),
   setActionsMaximized: (maximized) => set({ actionsMaximized: maximized }),
   setActionsSize: (size) => set({ actionsSize: size }),

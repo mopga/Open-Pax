@@ -11,7 +11,7 @@
  */
 
 import {
-  applyUserSettings, buildProvider, loadLLMConfig,
+  applyUserSettings, buildProvider, loadLLMConfig, LOCAL_TIMEOUT_MS,
   type BillingMode, type LLMRouter, type MechanicConfig, type ModelPrice,
   type ProviderKind, type UserLLMSettings,
 } from '../llm';
@@ -115,6 +115,8 @@ export interface LLMSettingsInput {
   pricing?: unknown;
   lightPricing?: unknown;
   contextLength?: unknown;
+  maxTokens?: unknown;
+  timeoutMs?: unknown;
   jsonMode?: unknown;
   budgetPerGameUsd?: unknown;
 }
@@ -191,6 +193,22 @@ export function resolveSettings(input: LLMSettingsInput, saved: UserLLMSettings 
     contextLength = preset.contextLength;
   }
 
+  let maxTokens: number | undefined;
+  if (input.maxTokens !== undefined && input.maxTokens !== null && input.maxTokens !== '') {
+    maxTokens = Number(input.maxTokens);
+    if (!Number.isInteger(maxTokens) || maxTokens < 1) {
+      throw new SettingsValidationError('Лимит генерации: положительное целое число токенов');
+    }
+  }
+
+  let timeoutMs: number | undefined;
+  if (input.timeoutMs !== undefined && input.timeoutMs !== null && input.timeoutMs !== '') {
+    timeoutMs = Number(input.timeoutMs);
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 5_000 || timeoutMs > 2_147_483_647) {
+      throw new SettingsValidationError('Таймаут ответа: целое число миллисекунд от 5000 до 2147483647');
+    }
+  }
+
   let budgetPerGameUsd: number | undefined;
   if (input.budgetPerGameUsd !== undefined && input.budgetPerGameUsd !== null && input.budgetPerGameUsd !== '') {
     budgetPerGameUsd = Number(input.budgetPerGameUsd);
@@ -216,6 +234,8 @@ export function resolveSettings(input: LLMSettingsInput, saved: UserLLMSettings 
     ...(parsePrice(input.pricing, 'pricing') ? { pricing: parsePrice(input.pricing, 'pricing') } : {}),
     ...(parsePrice(input.lightPricing, 'lightPricing') ? { lightPricing: parsePrice(input.lightPricing, 'lightPricing') } : {}),
     ...(contextLength ? { contextLength } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(typeof input.jsonMode === 'boolean' ? { jsonMode: input.jsonMode } : {}),
     ...(budgetPerGameUsd !== undefined ? { budgetPerGameUsd } : {}),
   };
@@ -266,8 +286,8 @@ export function isConfigured(router: LLMRouter): boolean {
 function mechanicConfigFor(s: UserLLMSettings, model: string): MechanicConfig {
   return {
     provider: s.provider, baseUrl: s.baseUrl, apiKey: s.apiKey, model,
-    timeoutMs: s.billing === 'local' ? 300_000 : 60_000, retries: 0, stream: false,
-    billing: s.billing, contextLength: s.contextLength,
+    timeoutMs: s.timeoutMs ?? (s.billing === 'local' || isLocalUrl(s.baseUrl) ? LOCAL_TIMEOUT_MS : 60_000), retries: 0, stream: false,
+    billing: s.billing, contextLength: s.contextLength, maxTokens: s.maxTokens,
   };
 }
 

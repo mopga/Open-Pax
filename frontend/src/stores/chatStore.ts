@@ -14,6 +14,7 @@ export interface AdvisorMessage {
   content: string;
   /** Проактивный комментарий советника после хода (SSE advisor_proactive) */
   proactive?: boolean;
+  requestId?: string;
 }
 
 /** Вкладки плавающей панели */
@@ -34,7 +35,7 @@ interface ChatState {
   setGameId: (gameId: string | null) => void;
   setPanelTab: (tab: FloatingPanelTab) => void;
   addAdvisorMessage: (msg: AdvisorMessage) => void;
-  appendToLastAdvisorMessage: (token: string) => void;
+  appendAdvisorToken: (requestId: string, token: string) => void;
   setAdvisorStreaming: (streaming: boolean) => void;
   reset: () => void;
 }
@@ -60,14 +61,13 @@ export const useChatStore = create<ChatState>((set) => ({
     advisorMessages: [...state.advisorMessages, msg],
   })),
 
-  // Дописать токен стрима к последнему сообщению ассистента
-  appendToLastAdvisorMessage: (token) => set((state) => {
-    const msgs = state.advisorMessages;
-    if (msgs.length === 0) return {};
-    const last = msgs[msgs.length - 1];
-    if (last.role !== 'assistant') return {};
-    const updated = [...msgs];
-    updated[updated.length - 1] = { ...last, content: last.content + token };
+  // Сводка хода может прийти посреди стрима. После загрузки сейва старого ID уже нет.
+  appendAdvisorToken: (requestId, token) => set((state) => {
+    const index = state.advisorMessages.findIndex(message => message.requestId === requestId);
+    if (index < 0) return state;
+    const updated = [...state.advisorMessages];
+    const message = updated[index];
+    updated[index] = { ...message, content: message.content + token };
     return { advisorMessages: updated };
   }),
 

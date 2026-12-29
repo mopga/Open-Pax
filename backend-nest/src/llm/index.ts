@@ -3,7 +3,7 @@ import { loadLLMConfig, type LLMFullConfig } from './config';
 
 export * from './types';
 export { LLMRouter, buildProvider } from './router';
-export { loadLLMConfig, applyUserSettings } from './config';
+export { loadLLMConfig, applyUserSettings, DEFAULT_TIMEOUT_MS, LOCAL_TIMEOUT_MS } from './config';
 export type {
   LLMConfig, LLMFullConfig, MechanicConfig, ConsolidationConfig,
   ProviderKind, BillingMode, UserLLMSettings,

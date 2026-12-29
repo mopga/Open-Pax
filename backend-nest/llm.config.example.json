@@ -4,45 +4,41 @@
     "Секция default задаёт провайдера/модель для ВСЕХ механик; mechanics.<имя> переопределяет отдельные механики.",
     "Механики: jump (симуляция прыжка), converter, advisor, suggestions, consolidation.",
     "apiKey может быть строкой-ключом или \"env:ИМЯ_ПЕРЕМЕННОЙ\" — значение возьмётся из окружения.",
-    "provider: \"openai-compatible\" покрывает Ollama, LM Studio, OpenRouter, vLLM и любой OpenAI-совместимый сервер.",
+    "provider: \"openai-compatible\" покрывает llama.cpp, LM Studio, OpenRouter, vLLM и другие OpenAI-совместимые серверы.",
+    "Замени model на точный ID из GET <baseUrl>/models. Для локального сервера без авторизации apiKey можно не указывать.",
+    "timeoutMs ограничивает весь ответ, включая SSE; без явного значения loopback-адрес получает 600000 мс, внешний API — 120000 мс.",
     "",
     "Пример 0 — MiniMax M3 Token Plan ($20 Plus):",
     "{ \"default\": { \"provider\": \"minimax\", \"baseUrl\": \"https://api.minimax.io/v1\", \"apiKey\": \"env:MINIMAX_API_KEY\", \"model\": \"MiniMax-M3\" } }",
     "",
-    "Пример 1 — локальная Ollama (всё на ней):",
-    "{ \"default\": { \"provider\": \"openai-compatible\", \"baseUrl\": \"http://localhost:11434/v1\", \"apiKey\": \"ollama\", \"model\": \"qwen2.5:14b\" } }",
+    "Пример 1 — локальный llama.cpp (все механики на одном сервере):",
+    "{ \"default\": { \"provider\": \"openai-compatible\", \"baseUrl\": \"http://127.0.0.1:8085/v1\", \"model\": \"ТОЧНЫЙ_ID_МОДЕЛИ\", \"timeoutMs\": 600000, \"maxTokens\": 16384 } }",
     "",
     "Пример 2 — OpenRouter:",
     "{ \"default\": { \"provider\": \"openai-compatible\", \"baseUrl\": \"https://openrouter.ai/api/v1\", \"apiKey\": \"env:OPENROUTER_API_KEY\", \"model\": \"anthropic/claude-sonnet-4\" } }",
     "",
-    "Пример 3 — смешанный: прыжки на сильной облачной модели, советник и подсказки локально:",
+    "Пример 3 — точечно: для медленной симуляции timeout 15 минут, остальные механики наследуют default:",
     "(см. секции ниже)"
   ],
 
   "default": {
     "provider": "openai-compatible",
-    "baseUrl": "http://localhost:11434/v1",
-    "apiKey": "ollama",
-    "model": "qwen2.5:14b",
-    "timeoutMs": 120000,
+    "baseUrl": "http://127.0.0.1:8085/v1",
+    "model": "ТОЧНЫЙ_ID_МОДЕЛИ",
+    "timeoutMs": 600000,
+    "maxTokens": 16384,
     "retries": 2,
     "stream": true
   },
 
   "mechanics": {
     "jump": {
-      "provider": "openai-compatible",
-      "baseUrl": "https://openrouter.ai/api/v1",
-      "apiKey": "env:OPENROUTER_API_KEY",
-      "model": "anthropic/claude-sonnet-4",
-      "timeoutMs": 180000
+      "timeoutMs": 900000
     },
     "advisor": {
-      "model": "qwen2.5:7b",
       "cache": true
     },
     "suggestions": {
-      "model": "qwen2.5:7b",
       "cache": true
     }
   }

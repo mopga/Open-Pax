@@ -10,7 +10,7 @@
  */
 
 import Anthropic from '@anthropic-ai/sdk';
-import { LLMError, type LLMGenerateOptions, type LLMProvider, type LLMResponse, type LLMUsage } from './types';
+import { DEFAULT_MAX_TOKENS, LLMError, type LLMGenerateOptions, type LLMProvider, type LLMResponse, type LLMUsage } from './types';
 
 export interface AnthropicOptions {
   apiKey: string;
@@ -21,8 +21,6 @@ export interface AnthropicOptions {
 }
 
 const OFFICIAL_BASE_URL = 'https://api.anthropic.com';
-/** Минимальный max_tokens: thinking тратит токены до ответа */
-const MIN_MAX_TOKENS = 16_000;
 /**
  * Модели, для которых на официальном API включаем серверный fallback при
  * отказе классификаторов (fallbacks: "default"). Через прокси/совместимые
@@ -36,15 +34,17 @@ export class AnthropicProvider implements LLMProvider {
 
   private client: Anthropic;
   private official: boolean;
+  private timeoutMs: number;
 
   constructor(opts: AnthropicOptions) {
     this.model = opts.model;
     const baseURL = (opts.baseUrl || OFFICIAL_BASE_URL).replace(/\/+$/, '').replace(/\/v1$/, '');
     this.official = baseURL === OFFICIAL_BASE_URL;
+    this.timeoutMs = opts.timeoutMs ?? 600_000;
     this.client = new Anthropic({
       apiKey: opts.apiKey,
       baseURL,
-      timeout: opts.timeoutMs ?? 600_000,
+      timeout: this.timeoutMs,
       maxRetries: opts.retries ?? 2,
     });
   }
@@ -56,7 +56,7 @@ export class AnthropicProvider implements LLMProvider {
   async stream(
     system: string,
     user: string,
-    onToken: (charsSoFar: number) => void,
+    onToken: (charsSoFar: number, delta?: string) => void,
     options: LLMGenerateOptions = {}
   ): Promise<LLMResponse> {
     return this.run(system, user, options, onToken);
@@ -66,41 +66,55 @@ export class AnthropicProvider implements LLMProvider {
     system: string,
     user: string,
     options: LLMGenerateOptions,
-    onToken?: (charsSoFar: number) => void
+    onToken?: (charsSoFar: number, delta?: string) => void
   ): Promise<LLMResponse> {
     const params = {
       model: this.model,
       system,
       messages: [{ role: 'user' as const, content: user || 'Выполни инструкции из системного сообщения.' }],
-      max_tokens: Math.max(options.maxTokens ?? 0, MIN_MAX_TOKENS),
+      max_tokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,
     };
 
     let message: Anthropic.Message | Anthropic.Beta.BetaMessage;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
       let chars = 0;
       const onText = (delta: string) => {
         chars += delta.length;
-        onToken?.(chars);
+        onToken?.(chars, delta);
       };
       if (this.official && FALLBACK_MODELS.has(this.model)) {
         const stream = this.client.beta.messages.stream({
           ...params,
           betas: ['server-side-fallback-2026-07-01'],
           fallbacks: 'default',
-        });
+        }, { signal: controller.signal });
         stream.on('text', onText);
         message = await stream.finalMessage();
       } else {
-        const stream = this.client.messages.stream(params);
+        const stream = this.client.messages.stream(params, { signal: controller.signal });
         stream.on('text', onText);
         message = await stream.finalMessage();
       }
     } catch (e) {
+      if (controller.signal.aborted) {
+        throw new LLMError(`${this.name}: таймаут запроса`, { provider: this.name, retriable: true });
+      }
       throw toLLMError(e, this.name);
+    } finally {
+      clearTimeout(timer);
     }
 
     if (message.stop_reason === 'refusal') {
       throw new LLMError(`${this.name}: модель отказалась отвечать на запрос (refusal)`, { provider: this.name });
+    }
+    if (message.stop_reason !== 'end_turn'
+      && message.stop_reason !== 'stop_sequence') {
+      const suffix = message.stop_reason === 'max_tokens'
+        ? '; ответ обрезан, увеличьте maxTokens'
+        : '';
+      throw new LLMError(`${this.name}: генерация прервана (stop_reason: ${message.stop_reason})${suffix}`, { provider: this.name });
     }
 
     // С включённым thinking первым идёт блок рассуждений — собираем только текст

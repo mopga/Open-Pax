@@ -97,7 +97,7 @@ function closeUnfinished(text: string): string {
  * Распарсить ответ LLM как JSON-объект с ремонтом.
  * Бросает Error, только если объект извлечь не удалось совсем.
  */
-export function parseJsonLoose<T = any>(text: string): T {
+export function parseJsonLoose<T = any>(text: string, opts: { repairTruncated?: boolean } = {}): T {
   const stripped = stripFences(text);
 
   // 1. Как есть
@@ -112,7 +112,10 @@ export function parseJsonLoose<T = any>(text: string): T {
   const noTrailing = removeTrailingCommas(balanced);
   try { return JSON.parse(noTrailing) as T; } catch { /* дальше */ }
 
-  // 4. Добиваем незакрытые скобки/строки (ответ обрезан по maxTokens)
+  // 4. Добиваем незакрытые скобки/строки только там, где потребитель
+  // может безопасно принять неполный ответ. Для симуляции это запрещено:
+  // даже готовое событие нельзя отделять от оборванного итога раунда.
+  if (opts.repairTruncated === false) return JSON.parse(noTrailing) as T;
   const closed = removeTrailingCommas(closeUnfinished(noTrailing));
   return JSON.parse(closed) as T;
 }

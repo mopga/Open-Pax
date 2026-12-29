@@ -35,6 +35,8 @@ export interface LLMResponse {
   usage?: LLMUsage;
 }
 
+export const DEFAULT_MAX_TOKENS = 16_384;
+
 export interface LLMGenerateOptions {
   temperature?: number;
   maxTokens?: number;
@@ -55,14 +57,14 @@ export interface LLMProvider {
   generate(system: string, user: string, options?: LLMGenerateOptions): Promise<LLMResponse>;
 
   /**
-   * Стриминг: onToken вызывается с накопленным числом символов.
+   * Стриминг: onToken получает общее число символов и очередной фрагмент текста.
    * Провайдеры без поддержки стриминга могут не реализовывать —
    * роутер откатится на generate().
    */
   stream?(
     system: string,
     user: string,
-    onToken: (charsSoFar: number) => void,
+    onToken: (charsSoFar: number, delta?: string) => void,
     options?: LLMGenerateOptions
   ): Promise<LLMResponse>;
 }
